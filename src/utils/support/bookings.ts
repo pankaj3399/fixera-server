@@ -3,6 +3,7 @@ import Booking from "../../models/booking";
 import Project from "../../models/project";
 import type { IUser } from "../../models/user";
 import { UserFacingError } from "../appErrors";
+import { getProfessionalDisplayName } from "../displayName";
 
 type PopulatedUser = {
   _id?: Types.ObjectId | string;
@@ -43,14 +44,12 @@ const idString = (value: unknown): string => {
   return String(value);
 };
 
+/**
+ * The professional's public username, as chat and the other customer-facing
+ * pages show it (never the legal company name), then the account name.
+ */
 export function professionalDisplayName(user: PopulatedUser | null | undefined): string {
-  const company = user?.businessInfo?.companyName?.trim();
-  if (company) return company;
-  const name = user?.name?.trim();
-  if (name) return name;
-  const username = user?.username?.trim();
-  if (username) return username;
-  return "Professional";
+  return getProfessionalDisplayName(user as Parameters<typeof getProfessionalDisplayName>[0], "Professional");
 }
 
 export function customerDisplayName(user: PopulatedUser | null | undefined): string {

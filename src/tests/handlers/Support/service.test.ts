@@ -168,6 +168,35 @@ describe('create support item service', () => {
     expect(ticketCreate).not.toHaveBeenCalled();
   });
 
+  it.each(['project_creation', 'customer', 'availability_service_area', 'Project creation', 'Customer'])(
+    'rejects the professional-only reason %s on a customer ticket (round 5 S-2)',
+    async (reason) => {
+      await expect(createSupportItemForUser({
+        user: customer,
+        body: { ...baseBody, reason },
+      })).rejects.toMatchObject({ status: 400, code: 'VALIDATION', field: 'reason' });
+      expect(ticketCreate).not.toHaveBeenCalled();
+      expect(uploadAttachment).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps the professional-only reasons for professionals', async () => {
+    for (const reason of ['project_creation', 'customer', 'availability_service_area']) {
+      await createSupportItemForUser({ user: professional, body: { ...baseBody, reason } });
+    }
+    expect(ticketCreate).toHaveBeenCalledTimes(3);
+    expect(ticketCreate).toHaveBeenLastCalledWith(
+      [expect.objectContaining({ reason: 'availability_service_area', userType: 'professional' })],
+      undefined,
+    );
+  });
+
+  it('numbers new tickets with the TIC prefix (round 5 S-2)', async () => {
+    const year = new Date().getUTCFullYear();
+    await createSupportItemForUser({ user: customer, body: baseBody });
+    expect(nextSequence).toHaveBeenCalledWith(`ticketNumber-${year}`, `TIC-${year}`);
+  });
+
   it('rejects meetings for customers', async () => {
     await expect(createSupportItemForUser({
       user: customer,

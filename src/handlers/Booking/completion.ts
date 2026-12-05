@@ -14,6 +14,7 @@ import {
 } from '../../utils/s3Upload';
 import { getProfessionalDisplayName } from '../../utils/displayName';
 import { captureAndTransferPayment } from '../Stripe/payment';
+import { reconcileMilestonePayments } from '../../utils/milestonePaymentReconcile';
 import { stripe, STRIPE_CONFIG } from '../../services/stripe';
 import {
   generateIdempotencyKey,
@@ -742,7 +743,7 @@ export const customerConfirmCompletion = async (req: Request, res: Response) => 
       });
     }
 
-    const booking = await Booking.findById(bookingId);
+    let booking = await Booking.findById(bookingId);
     if (!booking) {
       return res.status(404).json({
         success: false,
@@ -755,6 +756,27 @@ export const customerConfirmCompletion = async (req: Request, res: Response) => 
         success: false,
         error: { code: 'UNAUTHORIZED', message: 'Only the customer can confirm completion' }
       });
+    }
+
+    // 19E round 5: every paid milestone must have its recorded charge before
+    // the payout; a charge Stripe holds but the booking missed is recorded
+    // now, and a milestone marked paid without any charge is reopened.
+    if (booking.status === 'professional_completed' && Array.isArray(booking.milestonePayments) && booking.milestonePayments.length > 0) {
+      const reconciled = await reconcileMilestonePayments(String(booking._id));
+      // Always reload: another reconciliation may have changed a milestone
+      // after this request loaded the booking, even when this run changed
+      // nothing.
+      booking = (await Booking.findById(bookingId)) || booking;
+      if (reconciled.unresolved.length > 0) {
+        return res.status(409).json({
+          success: false,
+          error: {
+            code: 'MILESTONE_PAYMENT_UNRECORDED',
+            message: 'A milestone payment could not be verified yet. Please try again later or contact support.',
+          },
+          data: { milestones: reconciled.unresolved },
+        });
+      }
     }
 
     if (booking.status === COMPLETED_BOOKING_STATUS && getPendingExtraCostRefund(booking)) {
@@ -874,7 +896,14 @@ export const customerConfirmCompletion = async (req: Request, res: Response) => 
     });
 
     const completedBooking = await withAnonymizationWriteFence([userId], async (session) => Booking.findOneAndUpdate(
-      { _id: booking._id, status: PROFESSIONAL_COMPLETION_PENDING_STATUS },
+      {
+        _id: booking._id,
+        status: PROFESSIONAL_COMPLETION_PENDING_STATUS,
+        // A milestone reopened after the check above must block completion.
+        ...(Array.isArray(booking.milestonePayments) && booking.milestonePayments.length > 0
+          ? { milestonePayments: { $not: { $elemMatch: { status: { $ne: 'paid' }, amount: { $gt: 0 } } } } }
+          : {}),
+      },
       {
         $set: {
           status: COMPLETED_BOOKING_STATUS,
@@ -898,7 +927,17 @@ export const customerConfirmCompletion = async (req: Request, res: Response) => 
     ));
 
     if (!completedBooking) {
-      const currentBooking = await Booking.findById(booking._id).select('status payment.extraCostRefundPending');
+      const currentBooking = await Booking.findById(booking._id).select('status payment.extraCostRefundPending milestonePayments');
+      const unpaidNow = getUnpaidMilestoneCount(currentBooking?.milestonePayments as any);
+      if (currentBooking?.status === PROFESSIONAL_COMPLETION_PENDING_STATUS && unpaidNow > 0) {
+        return res.status(400).json({
+          success: false,
+          error: {
+            code: 'MILESTONES_UNPAID',
+            message: `Cannot confirm completion: ${unpaidNow} milestone payment(s) are still unpaid.`,
+          },
+        });
+      }
       if (currentBooking?.status === COMPLETED_BOOKING_STATUS) {
         if (getPendingExtraCostRefund(currentBooking)) {
           return res.status(409).json({

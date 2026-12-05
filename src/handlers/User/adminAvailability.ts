@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { DateTime } from 'luxon';
 import User, { type IUser } from '../../models/user';
+import { sendHandlerError } from '../../utils/handlerErrors';
 
 const DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'] as const;
 type Day = (typeof DAYS)[number];
@@ -158,12 +159,16 @@ export function isAdminAvailableForMeeting(
   return day?.available === true && scheduleStart !== null && scheduleEnd !== null && meetingStart >= scheduleStart && meetingEnd <= scheduleEnd;
 }
 
-function serialize(user: IUser) {
+function serialize(user: Pick<IUser, 'availability' | 'blockedDates' | 'blockedRanges' | 'timeZone'>) {
   return {
     availability: user.availability || {},
     blockedDates: user.blockedDates || [],
     blockedRanges: user.blockedRanges || [],
-    timeZone: user.timeZone || 'UTC',
+    // Round 5 item 9a: null when the admin never saved a zone, so the page
+    // defaults to the browser zone. Reporting "UTC" made the page show UTC
+    // as if it were the admin's choice. (Meeting checks still read a missing
+    // zone as UTC, see isAdminAvailableForMeeting.)
+    timeZone: isValidTimeZone(user.timeZone) ? user.timeZone : null,
   };
 }
 
@@ -248,11 +253,26 @@ export const updateAdminAvailability = async (req: Request, res: Response) => {
     return res.status(400).json({ success: false, msg: 'Availability and blocked dates/ranges are invalid' });
   }
 
-  user.availability = availability.availability;
-  user.blockedDates = blockedDates;
-  user.blockedRanges = blockedRanges;
-  user.timeZone = timeZone.trim();
-  user.adminAvailabilityConfigured = true;
-  await user.save();
-  return res.json({ success: true, data: serialize(user) });
+  // Round 5 item 9a: write only these fields. `user.save()` re-validated the
+  // whole admin document, so any older field the schema no longer accepts
+  // made every save fail (an unhandled 500) and the new zone was never stored.
+  try {
+    const updated = await User.findOneAndUpdate(
+      { _id: user._id, role: 'admin' },
+      {
+        $set: {
+          availability: availability.availability,
+          blockedDates,
+          blockedRanges,
+          timeZone: timeZone.trim(),
+          adminAvailabilityConfigured: true,
+        },
+      },
+      { new: true, runValidators: true, projection: { availability: 1, blockedDates: 1, blockedRanges: 1, timeZone: 1 } },
+    ).lean<Pick<IUser, 'availability' | 'blockedDates' | 'blockedRanges' | 'timeZone'>>();
+    if (!updated) return res.status(403).json({ success: false, msg: 'Admin access required' });
+    return res.json({ success: true, data: serialize(updated) });
+  } catch (error) {
+    return sendHandlerError(res, error, "We couldn't save your availability. Please try again.");
+  }
 };

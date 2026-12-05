@@ -61,32 +61,32 @@ const meetingInput = {
 describe('support ticket numbering', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    nextSequence.mockResolvedValue('SUP-2026-000001');
+    nextSequence.mockResolvedValue('TIC-2026-000001');
     ticketCreate.mockImplementation(async ([doc]: any[]) => [{ _id: doc._id || new Types.ObjectId(), ...doc }]);
   });
 
-  it('uses the atomic SUP-YYYY counter and stores the number', async () => {
+  it('uses the atomic TIC-YYYY counter and stores the number', async () => {
     const year = new Date().getUTCFullYear();
     const created = await createSupportTicketRecord(meetingInput);
-    expect(nextSequence).toHaveBeenCalledWith(`ticketNumber-${year}`, `SUP-${year}`);
+    expect(nextSequence).toHaveBeenCalledWith(`ticketNumber-${year}`, `TIC-${year}`);
     expect(ticketCreate).toHaveBeenCalledWith(
-      [expect.objectContaining({ ticketNumber: 'SUP-2026-000001' })],
+      [expect.objectContaining({ ticketNumber: 'TIC-2026-000001' })],
       undefined,
     );
-    expect(created.ticketNumber).toBe('SUP-2026-000001');
+    expect(created.ticketNumber).toBe('TIC-2026-000001');
   });
 
   it('retries a rare ticket-number collision with the next counter value', async () => {
     nextSequence
-      .mockResolvedValueOnce('SUP-2026-000001')
-      .mockResolvedValueOnce('SUP-2026-000002');
+      .mockResolvedValueOnce('TIC-2026-000001')
+      .mockResolvedValueOnce('TIC-2026-000002');
     ticketCreate
       .mockRejectedValueOnce({ code: 11000, keyPattern: { ticketNumber: 1 }, message: 'ticketNumber dup' })
       .mockImplementationOnce(async ([doc]: any[]) => [doc]);
 
     const created = await createSupportTicketRecord(meetingInput);
     expect(nextSequence).toHaveBeenCalledTimes(2);
-    expect(created.ticketNumber).toBe('SUP-2026-000002');
+    expect(created.ticketNumber).toBe('TIC-2026-000002');
   });
 
   it('turns a duplicate slotKeys write into a safe 409, never a second booking', async () => {
@@ -106,7 +106,7 @@ describe('atomic meeting reservations', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     reservedKeys.clear();
-    nextSequence.mockResolvedValue('SUP-2026-000001');
+    nextSequence.mockResolvedValue('TIC-2026-000001');
     deleteMany.mockResolvedValue({ deletedCount: 0 });
     insertMany.mockImplementation(async (docs: any[]) => {
       for (const doc of docs) {

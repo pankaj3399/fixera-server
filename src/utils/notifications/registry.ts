@@ -119,6 +119,14 @@ export interface EventDef {
   build: (ctx: NotifyContext) => NotifyBuildResult;
 }
 
+/** Booking zone and day/hour mode passed by the reschedule handlers (round 5 item 7). */
+const rescheduleDateFormat = (ctx: Record<string, unknown>) => ({
+  timeZone: typeof ctx.timeZone === 'string' ? ctx.timeZone : undefined,
+  newTimeZone: typeof ctx.newTimeZone === 'string' ? ctx.newTimeZone : undefined,
+  oldShowTime: typeof ctx.oldShowTime === 'boolean' ? ctx.oldShowTime : undefined,
+  newShowTime: typeof ctx.newShowTime === 'boolean' ? ctx.newShowTime : undefined,
+});
+
 const frontend = (path: string) => `${getFrontendUrl()}${path.startsWith('/') ? path : `/${path}`}`;
 
 const projectNotificationUrl = (projectId?: unknown) =>
@@ -617,6 +625,7 @@ export const NOTIFICATION_REGISTRY: Record<string, EventDef> = {
           String(ctx.reason || ''),
           String(ctx.bookingId || ''),
           typeof ctx.description === 'string' ? ctx.description : undefined,
+          rescheduleDateFormat(ctx),
         ),
     }),
     'booking',
@@ -1090,6 +1099,10 @@ export const NOTIFICATION_REGISTRY: Record<string, EventDef> = {
           String(ctx.customerName || 'the customer'),
           ctx.scheduledStart,
           String(ctx.bookingId || ''),
+          {
+            timeZone: typeof ctx.timeZone === 'string' ? ctx.timeZone : undefined,
+            showTime: typeof ctx.showTime === 'boolean' ? ctx.showTime : undefined,
+          },
         ),
     }),
     'booking',
@@ -1198,6 +1211,7 @@ export const NOTIFICATION_REGISTRY: Record<string, EventDef> = {
           String(ctx.reason || ''),
           String(ctx.bookingId || ''),
           typeof ctx.description === 'string' ? ctx.description : undefined,
+          rescheduleDateFormat(ctx),
         ),
     }),
     'booking',

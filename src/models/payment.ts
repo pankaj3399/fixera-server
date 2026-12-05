@@ -53,6 +53,21 @@ export interface IPaymentRefund {
   status?: "pending" | "requires_action" | "succeeded" | "failed" | "canceled";
 }
 
+export interface PaymentDiscountSnapshot {
+  loyaltyTier?: string;
+  loyaltyPercentage?: number;
+  loyaltyAmount?: number;
+  repeatBuyerPercentage?: number;
+  repeatBuyerAmount?: number;
+  pointsRedeemed?: number;
+  pointsDiscountAmount?: number;
+  referralDiscountAmount?: number;
+  codeDiscountAmount?: number;
+  codeLabel?: string;
+  totalDiscount?: number;
+  originalAmount?: number;
+}
+
 export interface IPayment extends Document {
   booking: Types.ObjectId;
   bookingNumber?: string;
@@ -71,8 +86,12 @@ export interface IPayment extends Document {
   totalWithVat?: number;
   reverseCharge?: boolean;
   vatBreakdown?: VatBreakdownLine[];
+  /** F1 round 5: the discount this charge's checkout gave (the ledger source once `booking.payment` moves on). */
+  discount?: PaymentDiscountSnapshot;
   platformCommission?: number;
   professionalPayout?: number;
+  /** QA1 N4: the professional's net price after a partial refund (what the transfer pays, before VAT). */
+  professionalPayoutAfterRefund?: number;
   extraCostAmount?: number;
   extraCostCustomerNetAmount?: number;
   extraCostVatAmount?: number;
@@ -104,6 +123,9 @@ export interface IPayment extends Document {
   transferAttempt?: number;
   transferFailureReason?: string;
   transferAttemptedAt?: Date;
+  /** Amount of stripeTransferId in minor units of transferCurrency (19D round 5). */
+  transferAmount?: number;
+  transferCurrency?: string;
 
   refunds: IPaymentRefund[];
 
@@ -255,8 +277,26 @@ const PaymentSchema = new Schema<IPayment>(
       vatCountry: { type: String },
       vatLabel: { type: String },
     }],
+    discount: {
+      type: new Schema({
+        loyaltyTier: { type: String },
+        loyaltyPercentage: { type: Number },
+        loyaltyAmount: { type: Number },
+        repeatBuyerPercentage: { type: Number },
+        repeatBuyerAmount: { type: Number },
+        pointsRedeemed: { type: Number },
+        pointsDiscountAmount: { type: Number },
+        referralDiscountAmount: { type: Number },
+        codeDiscountAmount: { type: Number },
+        codeLabel: { type: String },
+        totalDiscount: { type: Number },
+        originalAmount: { type: Number },
+      }, { _id: false }),
+      default: undefined,
+    },
     platformCommission: { type: Number },
     professionalPayout: { type: Number },
+    professionalPayoutAfterRefund: { type: Number, min: 0 },
     extraCostAmount: { type: Number },
     extraCostCustomerNetAmount: { type: Number },
     extraCostVatAmount: { type: Number },
@@ -287,6 +327,11 @@ const PaymentSchema = new Schema<IPayment>(
     transferAttempt: { type: Number, min: 0, default: 0 },
     transferFailureReason: { type: String, maxlength: 1000 },
     transferAttemptedAt: { type: Date },
+    // 19D round 5: the milestone and booking payout writers always set these,
+    // but without schema paths Mongoose (strict) dropped them, so every
+    // payment record showed "Transfer amount: Not recorded".
+    transferAmount: { type: Number, min: 0 },
+    transferCurrency: { type: String },
 
     refunds: { type: [PaymentRefundSchema], default: [] },
 

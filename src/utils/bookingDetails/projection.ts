@@ -765,6 +765,7 @@ const buildPayments = async (params: {
         : [],
       platformCommission: num(payment.platformCommission),
       professionalPayout: num(payment.professionalPayout),
+      professionalPayoutAfterRefund: num(payment.professionalPayoutAfterRefund),
       stripeFeeAmount: num(payment.stripeFeeAmount),
       originalCurrency: str(payment.originalCurrency),
       fxRate: num(payment.fxRate),
@@ -796,6 +797,7 @@ const buildPayments = async (params: {
     if (viewerRole === 'customer') {
       record.platformCommission = null;
       record.professionalPayout = null;
+      record.professionalPayoutAfterRefund = null;
       record.stripeFeeAmount = null;
       record.transfer = null;
     }

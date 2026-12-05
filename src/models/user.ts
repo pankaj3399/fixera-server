@@ -45,6 +45,13 @@ export interface IUser extends Document {
     verificationCodeExpires?: Date;
     /** Last email change made from the signup code step (cooldown between edits). */
     signupEmailChangedAt?: Date;
+    /** SHA-256 of the single-use forgot-password token (never the raw token). */
+    passwordResetTokenHash?: string;
+    passwordResetExpires?: Date;
+    /** Last forgot-password email (resend cooldown). */
+    passwordResetRequestedAt?: Date;
+    /** Set by a password reset: sessions (JWTs) issued before it are revoked. */
+    passwordChangedAt?: Date;
     vatNumber?: string;
     isVatVerified?: boolean;
     idProofUrl?: string;
@@ -319,6 +326,22 @@ const UserSchema = new Schema({
     signupEmailChangedAt: {
         type: Date,
         select: false
+    },
+    passwordResetTokenHash: {
+        type: String,
+        select: false
+    },
+    passwordResetExpires: {
+        type: Date,
+        select: false
+    },
+    passwordResetRequestedAt: {
+        type: Date,
+        select: false
+    },
+    passwordChangedAt: {
+        type: Date,
+        required: false
     },
     vatNumber: {
         type: String,

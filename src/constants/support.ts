@@ -133,3 +133,37 @@ export const SUPPORT_REASON_LABELS: Record<SupportReasonId, string> = SUPPORT_RE
   },
   {} as Record<SupportReasonId, string>,
 );
+
+/**
+ * New support ticket/meeting numbers read `TIC-YYYY-NNNNNN`. Records created
+ * before round 5 keep their `SUP-YYYY-NNNNNN` number (they are never
+ * rewritten) and stay searchable through the ticket-number filter.
+ */
+export const SUPPORT_TICKET_NUMBER_PREFIX = 'TIC';
+
+export function supportTicketNumberPrefix(year: number): string {
+  return `${SUPPORT_TICKET_NUMBER_PREFIX}-${year}`;
+}
+
+/**
+ * Reasons that only make sense for professionals (they create projects, have
+ * customers and manage availability / service areas). Customers never see
+ * them and the API rejects them on customer-created tickets.
+ */
+export const PROFESSIONAL_ONLY_SUPPORT_REASON_IDS: readonly SupportReasonId[] = [
+  'project_creation',
+  'customer',
+  'availability_service_area',
+];
+
+export function isSupportReasonAllowedForUserType(
+  reason: SupportReasonId,
+  userType: SupportUserType,
+): boolean {
+  if (userType === 'professional') return true;
+  return !PROFESSIONAL_ONLY_SUPPORT_REASON_IDS.includes(reason);
+}
+
+export function supportReasonOptionsForUserType(userType: SupportUserType): SupportReasonOption[] {
+  return SUPPORT_REASON_OPTIONS.filter((reason) => isSupportReasonAllowedForUserType(reason.id, userType));
+}

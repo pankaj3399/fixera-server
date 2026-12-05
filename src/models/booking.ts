@@ -97,6 +97,8 @@ export interface IBookingMilestone extends IQuotationMilestone {
   payoutPendingVat?: number;
   /** Connected account the pending attempt was sent to (a retry must not change it). */
   payoutPendingDestination?: string;
+  /** Settled amount (minor units) of the milestone's charge for the pending attempt. */
+  payoutPendingSettled?: number;
   /** Set when Stripe reversed (or failed) payoutTransferId; the payout is due again. */
   payoutReversedAt?: Date;
   payoutReversedTransferIds?: string[];
@@ -292,6 +294,8 @@ export interface IBookingScheduleSnapshot {
   scheduledEndTime?: string;
   assignedTeamMembers?: Types.ObjectId[];
   resourcePlan?: { resourceId: Types.ObjectId; days: Date[] }[];
+  /** Zone the proposed start was built in (reschedule proposals only). */
+  scheduleTimeZone?: string;
 }
 
 export interface IBooking extends Document {
@@ -354,6 +358,12 @@ export interface IBooking extends Document {
   lastReminderSentAt?: Date;
   customerRejectionReason?: string;
   milestonePayments?: IBookingMilestone[];
+  /**
+   * CodeRabbit round 5: a refund request holding this lease is computing and
+   * issuing its refund. Milestone completion waits until it ends or expires,
+   * so a milestone completed mid-refund is never refunded.
+   */
+  refundLease?: { holder?: string; until?: Date };
   /** Per-payment discount snapshots (see IPaymentDiscountLedgerEntry). Not selected by default. */
   paymentDiscountLedger?: IPaymentDiscountLedgerEntry[];
   selectedSubprojectIndex?: number;
@@ -437,6 +447,26 @@ export interface IBooking extends Document {
     transferAttempt?: number;
     transferFailureReason?: string;
     transferAttemptedAt?: Date;
+    /**
+     * Request of a transfer attempt whose outcome is unknown (network error,
+     * Stripe 5xx). A retry resends exactly this request under the stored
+     * idempotency key until it is recorded or definitively rejected.
+     */
+    transferPendingAmount?: number;
+    transferPendingCurrency?: string;
+    transferPendingDestination?: string;
+    /** Charge id, or "platform-balance" for a platform-funded transfer. */
+    transferPendingSource?: string;
+    transferPendingGross?: number;
+    transferPendingVat?: number;
+    /** Background payout retry: next due time and failed attempts (backoff). */
+    payoutRetryAt?: Date;
+    payoutRetryCount?: number;
+    /**
+     * A milestone booking ended by a refund request without cash to refund:
+     * its paid milestones are still owed to the professional.
+     */
+    milestonePayoutDue?: boolean;
 
     // Financial breakdown
     stripeFeeAmount?: number;
@@ -1151,6 +1181,7 @@ const BookingSchema = new Schema({
     payoutPendingGross: { type: Number, min: 0 },
     payoutPendingVat: { type: Number, min: 0 },
     payoutPendingDestination: { type: String },
+    payoutPendingSettled: { type: Number, min: 0 },
     payoutReversedAt: { type: Date },
     payoutReversedTransferIds: { type: [String], default: undefined },
     stripeClientSecret: { type: String },
@@ -1158,6 +1189,10 @@ const BookingSchema = new Schema({
     completedAt: { type: Date },
     paidAt: { type: Date }
   }],
+  refundLease: {
+    type: new Schema({ holder: { type: String, maxlength: 100 }, until: { type: Date } }, { _id: false }),
+    default: undefined,
+  },
   // Customer-only financial history: excluded from default reads so booking
   // payloads never carry it; the savings read model selects it explicitly.
   // No default, so loading a booking without it and saving never rewrites it.
@@ -1324,6 +1359,15 @@ const BookingSchema = new Schema({
     transferAttempt: { type: Number, min: 0, default: 0 },
     transferFailureReason: { type: String, maxlength: 1000 },
     transferAttemptedAt: { type: Date },
+    transferPendingAmount: { type: Number, min: 0 },
+    transferPendingCurrency: { type: String },
+    transferPendingDestination: { type: String },
+    transferPendingSource: { type: String },
+    transferPendingGross: { type: Number, min: 0 },
+    transferPendingVat: { type: Number, min: 0 },
+    payoutRetryAt: { type: Date },
+    payoutRetryCount: { type: Number, min: 0 },
+    milestonePayoutDue: { type: Boolean },
 
     // Financial breakdown
     stripeFeeAmount: { type: Number },
@@ -1541,6 +1585,7 @@ const BookingSchema = new Schema({
       scheduledBufferUnit: { type: String, enum: ['hours', 'days'] },
       scheduledStartTime: { type: String, match: TIME_24H_REGEX },
       scheduledEndTime: { type: String, match: TIME_24H_REGEX },
+      scheduleTimeZone: { type: String, trim: true, maxlength: 64 },
       resourcePlan: { type: [{ resourceId: { type: Schema.Types.ObjectId, ref: 'User', required: true }, days: [Date] }], default: undefined },
       assignedTeamMembers: [{
         type: Schema.Types.ObjectId,
@@ -1579,6 +1624,7 @@ const BookingSchema = new Schema({
       scheduledBufferUnit: { type: String, enum: ['hours', 'days'] },
       scheduledStartTime: { type: String, match: TIME_24H_REGEX },
       scheduledEndTime: { type: String, match: TIME_24H_REGEX },
+      scheduleTimeZone: { type: String, trim: true, maxlength: 64 },
       resourcePlan: { type: [{ resourceId: { type: Schema.Types.ObjectId, ref: 'User', required: true }, days: [Date] }], default: undefined },
       assignedTeamMembers: [{ type: Schema.Types.ObjectId, ref: 'User' }],
     },
@@ -1958,15 +2004,21 @@ BookingSchema.post("save", async function (doc) {
       await releaseCalendarReservations("booking", doc._id, session || undefined);
     }
     if (doc.calendarReleasePending) {
-      await Booking.updateOne({ _id: doc._id }, { $unset: { calendarReleasePending: 1 } });
+      // In the save's own transaction: an unsessioned write to this document
+      // would wait on the transaction's lock until the transaction times out.
+      await Booking.updateOne({ _id: doc._id }, { $unset: { calendarReleasePending: 1 } }, session ? { session } : undefined);
       doc.calendarReleasePending = undefined;
     }
   } catch (error) {
     console.error("Failed to release booking calendar reservations; retry queued", error);
     doc.calendarReleasePending = true;
+    // With the save's session too: the marker matters only if the terminal
+    // status commits, and it commits or rolls back with it.
+    const session = typeof (doc as any).$session === "function" ? (doc as any).$session() : undefined;
     await Booking.updateOne(
       { _id: doc._id },
       { $set: { calendarReleasePending: true } },
+      session ? { session } : undefined,
     ).catch((updateError) => {
       console.error("Failed to record pending booking calendar release", updateError);
     });

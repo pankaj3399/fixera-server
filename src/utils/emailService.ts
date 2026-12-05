@@ -2,6 +2,7 @@ import { TransactionalEmailsApi, SendSmtpEmail, TransactionalEmailsApiApiKeys } 
 import mongoose from "mongoose";
 import { logEmail } from "./emailLogger";
 import type { ChatMirrorLine } from "./notifications/chatEmailMirror";
+import { formatEmailScheduleStart, type EmailScheduleFormat } from "./bookingEmailDates";
 
 interface SendEmailMeta {
   template?: string;
@@ -1948,12 +1949,25 @@ const formatCurrency = (amount: number, currency = 'EUR'): string => {
   return `${escapeHtml(code)} ${safe.toFixed(2)}`;
 };
 
-const formatDateTime = (value: Date | string | null | undefined): string => {
-  if (!value) return 'TBD';
-  const d = value instanceof Date ? value : new Date(value);
-  if (isNaN(d.getTime())) return 'TBD';
-  return d.toLocaleString('en-GB', { year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit' });
-};
+/**
+ * Booking start in the booking's zone (round 5 item 7). The old
+ * `toLocaleString` without a zone used the host zone (UTC), so a day-mode
+ * start stored as Brussels midnight printed one day early at 23:00.
+ */
+const formatDateTime = (
+  value: Date | string | null | undefined,
+  options?: EmailScheduleFormat,
+): string => formatEmailScheduleStart(value, options);
+
+/** Zone and day/hour mode of the two starts in a reschedule email. */
+export interface RescheduleEmailDateFormat {
+  /** Zone of the original start (the booking's zone). */
+  timeZone?: string | null;
+  /** Zone the proposed start was built in; defaults to timeZone. */
+  newTimeZone?: string | null;
+  oldShowTime?: boolean;
+  newShowTime?: boolean;
+}
 
 const formatUtcDateTime = (value: Date | string | null | undefined): string => {
   if (!value) return 'Unknown time';
@@ -2194,7 +2208,8 @@ export const sendBookingScheduledEmail = async (
   custName: string,
   profName: string,
   scheduledStart: Date | string | null | undefined,
-  bookingId: string
+  bookingId: string,
+  dateFormat?: EmailScheduleFormat,
 ): Promise<boolean> => {
   const content = `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
@@ -2205,7 +2220,7 @@ export const sendBookingScheduledEmail = async (
           <strong>${escapeHtml(profName)}</strong> has scheduled your booking.
         </p>
         <div style="background: #e8f4fd; border-left: 4px solid #3b82f6; padding: 15px; margin: 20px 0;">
-          <p style="color: #333; margin: 0;"><strong>Scheduled Start:</strong> ${escapeHtml(formatDateTime(scheduledStart))}</p>
+          <p style="color: #333; margin: 0;"><strong>Scheduled Start:</strong> ${escapeHtml(formatDateTime(scheduledStart, dateFormat))}</p>
         </div>
         ${buildEmailButton(buildBookingLink(bookingId), 'View Booking')}
         ${getEmailFooter()}
@@ -2225,6 +2240,7 @@ export const sendBookingScheduledProfessionalEmail = async (
   custName: string,
   scheduledStart: Date | string | null | undefined,
   bookingId: string,
+  dateFormat?: EmailScheduleFormat,
 ): Promise<boolean> => {
   const content = `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
@@ -2235,7 +2251,7 @@ export const sendBookingScheduledProfessionalEmail = async (
           A start date has been set for your booking with <strong>${escapeHtml(custName)}</strong>.
         </p>
         <div style="background: #e8f4fd; border-left: 4px solid #3b82f6; padding: 15px; margin: 20px 0;">
-          <p style="color: #333; margin: 0;"><strong>Scheduled Start:</strong> ${escapeHtml(formatDateTime(scheduledStart))}</p>
+          <p style="color: #333; margin: 0;"><strong>Scheduled Start:</strong> ${escapeHtml(formatDateTime(scheduledStart, dateFormat))}</p>
         </div>
         ${buildEmailButton(buildBookingLink(bookingId), 'View Booking')}
         ${getEmailFooter()}
@@ -2265,7 +2281,8 @@ export const sendRescheduleRequestedEmail = async (
   newDate: Date | string | null | undefined,
   reason: string,
   bookingId: string,
-  description?: string
+  description?: string,
+  dateFormat?: RescheduleEmailDateFormat,
 ): Promise<boolean> => {
   const content = `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
@@ -2276,8 +2293,8 @@ export const sendRescheduleRequestedEmail = async (
           <strong>${escapeHtml(profName)}</strong> has requested to reschedule your booking.
         </p>
         <div style="background: #fff3cd; border-left: 4px solid #ffc107; padding: 15px; margin: 20px 0;">
-          <p style="color: #333; margin: 0 0 8px 0;"><strong>Original Start:</strong> ${escapeHtml(formatDateTime(oldDate))}</p>
-          <p style="color: #333; margin: 0 0 8px 0;"><strong>Proposed Start:</strong> ${escapeHtml(formatDateTime(newDate))}</p>
+          <p style="color: #333; margin: 0 0 8px 0;"><strong>Original Start:</strong> ${escapeHtml(formatDateTime(oldDate, { timeZone: dateFormat?.timeZone, showTime: dateFormat?.oldShowTime }))}</p>
+          <p style="color: #333; margin: 0 0 8px 0;"><strong>Proposed Start:</strong> ${escapeHtml(formatDateTime(newDate, { timeZone: dateFormat?.newTimeZone || dateFormat?.timeZone, showTime: dateFormat?.newShowTime }))}</p>
           <p style="color: #333; margin: 0;"><strong>Reason:</strong> ${escapeHtml(reason)}</p>${rescheduleDescriptionRow(description)}
         </div>
         <p style="color: #666; line-height: 1.6;">
@@ -2942,6 +2959,7 @@ export const sendRescheduleRequestedByCustomerEmail = async (
   reason: string,
   bookingId: string,
   description?: string,
+  dateFormat?: RescheduleEmailDateFormat,
 ): Promise<boolean> => {
   const content = `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
@@ -2952,8 +2970,8 @@ export const sendRescheduleRequestedByCustomerEmail = async (
           <strong>${escapeHtml(custName)}</strong> has requested to reschedule your shared booking.
         </p>
         <div style="background: #fff3cd; border-left: 4px solid #ffc107; padding: 15px; margin: 20px 0;">
-          <p style="color: #333; margin: 0 0 8px 0;"><strong>Original Start:</strong> ${escapeHtml(formatDateTime(oldDate))}</p>
-          <p style="color: #333; margin: 0 0 8px 0;"><strong>Proposed Start:</strong> ${escapeHtml(formatDateTime(newDate))}</p>
+          <p style="color: #333; margin: 0 0 8px 0;"><strong>Original Start:</strong> ${escapeHtml(formatDateTime(oldDate, { timeZone: dateFormat?.timeZone, showTime: dateFormat?.oldShowTime }))}</p>
+          <p style="color: #333; margin: 0 0 8px 0;"><strong>Proposed Start:</strong> ${escapeHtml(formatDateTime(newDate, { timeZone: dateFormat?.newTimeZone || dateFormat?.timeZone, showTime: dateFormat?.newShowTime }))}</p>
           <p style="color: #333; margin: 0;"><strong>Reason:</strong> ${escapeHtml(reason)}</p>${rescheduleDescriptionRow(description)}
         </div>
         ${buildEmailButton(buildBookingLink(bookingId), 'Review Request', '#ffc107')}

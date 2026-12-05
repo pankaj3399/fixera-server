@@ -47,6 +47,7 @@ import { isUserFacingError, UserFacingError } from "../utils/appErrors";
 import { safeErrorSummary } from "../utils/safeErrorLog";
 import { notify } from "../utils/notifications/notify";
 import type { InvoiceArtifactHistoryEntry } from "../Types/invoice";
+import { formatBookingDocumentDate, resolveBookingEmailTimeZone } from "../utils/bookingEmailDates";
 
 export const SELF_BILLING_NOTE = "Prepared and sent on behalf of the supplier.";
 const SELF_BILLING_CUSTOMIZATION_ID =
@@ -576,6 +577,9 @@ const getRawPricingLinesForUbl = (
   // Same basis as the PDF builder: milestone scope, recovered full discount,
   // and any partial-refund reduction. Keeps both documents in lockstep.
   const basis = normalizeInvoiceBasis(booking, commissionPercent);
+  // Point 5 round 5: the lines show the service before a partial refund and
+  // the refund follows as its own allowance; the totals stay post-refund.
+  const lineServiceNet = basis.preRefundServiceNet;
   const supplierVat = options.selfBilling ? getSupplierVatContext(booking, options.platform) : null;
   const reverseCharge = options.selfBilling
     ? Boolean(supplierVat?.reverseCharge)
@@ -648,7 +652,7 @@ const getRawPricingLinesForUbl = (
                 selectedExtraOptions: booking.selectedExtraOptions,
                 quoteIncludesSelectedOptions: quoteAmountIncludesSelectedExtras(booking),
               })
-            : moneyNumber(basis.serviceNet > 0 ? basis.serviceNet : (booking.payment?.netAmount ?? booking.payment?.amount)),
+            : moneyNumber(lineServiceNet > 0 ? lineServiceNet : (booking.payment?.netAmount ?? booking.payment?.amount)),
           price: options.selfBilling
             ? calculateSupplierInvoiceNet({
                 quoteAmount: booking.quote?.amount,
@@ -656,7 +660,7 @@ const getRawPricingLinesForUbl = (
                 selectedExtraOptions: booking.selectedExtraOptions,
                 quoteIncludesSelectedOptions: quoteAmountIncludesSelectedExtras(booking),
               })
-            : moneyNumber(basis.serviceNet > 0 ? basis.serviceNet : (booking.payment?.netAmount ?? booking.payment?.amount)),
+            : moneyNumber(lineServiceNet > 0 ? lineServiceNet : (booking.payment?.netAmount ?? booking.payment?.amount)),
           vatRate,
           vatAmount: 0,
       }];
@@ -685,7 +689,7 @@ const getRawPricingLinesForUbl = (
         repeatBuyerDiscount: basis.discount?.repeatBuyerAmount,
         quoteIncludesSelectedOptions: quoteAmountIncludesSelectedExtras(booking),
       });
-      const scale = supplierNetForScale > 0 ? moneyNumber(basis.serviceNet) / supplierNetForScale : 1;
+      const scale = supplierNetForScale > 0 ? moneyNumber(lineServiceNet) / supplierNetForScale : 1;
       baseLines = [
         ...baseLines,
         ...selectedOptions.map((line: UblLine) => ({
@@ -724,7 +728,7 @@ const getRawPricingLinesForUbl = (
       selectedExtraOptions: booking.selectedExtraOptions,
       quoteIncludesSelectedOptions: quoteAmountIncludesSelectedExtras(booking),
     });
-    const customerNet = moneyNumber(basis.serviceNet);
+    const customerNet = moneyNumber(lineServiceNet);
     // The service line is the remainder of the full (pre-discount) price
     // after the options; the discounts follow as their own allowances.
     // Taking it from the discounted net and grossing all lines up afterwards
@@ -860,24 +864,39 @@ const getRawPricingLinesForUbl = (
           allowance: true,
         }]
       : [];
+    // Point 5 round 5: a partial refund is deducted from the professional's
+    // price as its own allowance (375 - 250 = 125).
+    const supplierRefundLines: UblLine[] = basis.refund && basis.refund.supplierNet > 0
+      ? [{
+          description: "Refund",
+          amount: -roundUblMoney(basis.refund.supplierNet),
+          price: -roundUblMoney(basis.refund.supplierNet),
+          vatRate,
+          vatAmount: 0,
+          allowance: true,
+        }]
+      : [];
     const lines = [
       serviceLine,
       ...optionLines,
       ...getExtraCostLinesForUbl(booking, vatRate, reverseCharge, false),
       ...repeatDiscountLines,
+      ...supplierRefundLines,
     ];
     const totals = calculateInvoiceSideTotals({ lines, reverseCharge, vatRate, vatLabel: supplierVat?.vatLabel });
     return { lines: lines.map((line) => ({ ...line, vatAmount: reverseCharge ? 0 : Math.round(line.amount * (line.vatRate ?? vatRate)) / 100 })), totals };
   }
 
-  if (basis.milestoneActive || basis.refund) {
-    baseLines = scaleLineItemsToTotal(baseLines, basis.serviceNet).map(line => ({ ...line, price: line.amount }));
+  // The lines are pre-refund (Point 5 round 5): only the milestone scope is
+  // rescaled; a refund is its own allowance below.
+  if (basis.milestoneActive) {
+    baseLines = scaleLineItemsToTotal(baseLines, lineServiceNet).map(line => ({ ...line, price: line.amount }));
   }
   const baseNet = baseLines.reduce((sum, line) => sum + line.amount, 0);
   const targetBaseNet = baseLinesAtFullPrice
-    ? Math.round((moneyNumber(basis.serviceNet) + customerServiceDiscountTotal(basis.discount)) * 100) / 100
-    : (basis.milestoneActive || basis.serviceNet > 0)
-    ? moneyNumber(basis.serviceNet)
+    ? Math.round((moneyNumber(lineServiceNet) + customerServiceDiscountTotal(basis.discount)) * 100) / 100
+    : (basis.milestoneActive || lineServiceNet > 0)
+    ? moneyNumber(lineServiceNet)
     : baseNet;
   if (Math.abs(targetBaseNet - baseNet) >= 0.01) {
     baseLines.push({
@@ -890,9 +909,13 @@ const getRawPricingLinesForUbl = (
   }
   const serviceAndDiscountLines = withCustomerDiscountLines(booking, baseLines, vatRate, reverseCharge, basis.discount, baseLinesAtFullPrice)
     ?? [...baseLines, ...getExtraCostLinesForUbl(booking, vatRate, reverseCharge, true)];
-  // normalizeInvoiceBasis already deducts the refund. Keep its facts in the
-  // header note; another negative line would deduct it a second time.
-  const lines = serviceAndDiscountLines;
+  // The refund is its own allowance after the service and discount lines,
+  // apportioned over the VAT rates like the discounts, so the lines add up to
+  // the post-refund total (BR-CO-10/13) and the VAT is on the remainder.
+  const refundLines: UblLine[] = basis.refund && basis.refund.net > 0
+    ? refundAllowanceLines(serviceAndDiscountLines, basis.refund.net, vatRate, reverseCharge)
+    : [];
+  const lines = [...serviceAndDiscountLines, ...refundLines];
   const totals = calculateInvoiceSideTotals({ lines, reverseCharge, vatRate, vatLabel: booking.payment?.vatLabel });
   const reconciledLines = lines.map(line => ({ ...line, vatAmount: reverseCharge ? 0 : Math.round(line.amount * (line.vatRate ?? vatRate)) / 100 }));
   if (booking.payment?.totalWithVat != null || basis.milestoneActive) {
@@ -912,6 +935,26 @@ const getRawPricingLinesForUbl = (
       roundCreditMoney(reconciledLines[reconciledLines.length - 1].vatAmount + vatDelta);
   }
   return { lines: reconciledLines, totals };
+};
+
+/**
+ * The customer refund as allowance line(s): one per VAT rate present in the
+ * lines, apportioned by their net share (largest remainder in cents).
+ */
+const refundAllowanceLines = (lines: UblLine[], refundNet: number, vatRate: number, reverseCharge: boolean): UblLine[] => {
+  const rateOf = (line: UblLine): number => (reverseCharge ? 0 : moneyNumber(line.vatRate ?? vatRate));
+  const rates = [...new Set(lines.map(rateOf))].sort((a, b) => a - b);
+  const netByRate = rates.map((rate) => lines.filter((line) => rateOf(line) === rate)
+    .reduce((sum, line) => sum + line.amount, 0));
+  const shares = rates.length > 1 ? apportionByShare(roundUblMoney(refundNet), netByRate.map((net) => Math.max(0, net))) : [roundUblMoney(refundNet)];
+  return rates.map((rate, index) => ({
+    description: "Refund",
+    amount: -shares[index],
+    price: -shares[index],
+    vatRate: rate,
+    vatAmount: 0,
+    allowance: true,
+  })).filter((line) => line.amount < 0);
 };
 
 /** Service discounts shown as their own customer invoice lines (same set as below). */
@@ -1052,6 +1095,7 @@ const describeRefundForUbl = (booking: any, currency: string): string | undefine
     date: refund.date,
     reason: refund.reason,
     description: refund.description,
+    timeZone: resolveBookingEmailTimeZone(booking, booking?.professional),
   });
 };
 
@@ -2467,11 +2511,11 @@ export const buildPartialRefundDescription = (args: {
   date?: Date | string;
   reason?: string;
   description?: string;
+  /** Booking zone; the refund day prints as that local day. */
+  timeZone?: string;
 }): string => {
-  const date = args.date ? new Date(args.date) : undefined;
-  const dateLabel = date && !Number.isNaN(date.getTime())
-    ? ` on ${date.toISOString().slice(0, 10)}`
-    : "";
+  const dateText = formatBookingDocumentDate(args.date, args.timeZone, "iso");
+  const dateLabel = dateText ? ` on ${dateText}` : "";
   const reasonLabel = args.reason ? `: ${args.reason}` : "";
   const descriptionLabel = args.description ? ` — ${args.description}` : "";
   return `Partial refund of ${args.amount.toFixed(2)} ${args.currency}${dateLabel}${reasonLabel}${descriptionLabel}`;
@@ -2682,10 +2726,18 @@ export async function ensurePartialRefundCreditArtifacts(
       if (delta < 0.01 || prior.some(fact => fact.key === key)) continue;
       // Supplier credits use the VAT and amount on the ISSUED document,
       // never a newly resolved supplier tax setting.
-      const refundShare = issued.customer?.totalWithVat
-        ? Math.min(1, Math.max(0, (cumulativeRefund - original.refundAmount) / issued.customer.totalWithVat)) : 0;
-      const targetNet = side === "supplier" ? roundCreditMoney(original.netAmount * refundShare) : original.netAmount - remaining.netAmount;
-      const targetVat = side === "supplier" ? roundCreditMoney(original.vatAmount * refundShare) : original.vatAmount - remaining.vatAmount;
+      // The supplier credit is the capped supplier refund deduction (what the
+      // professional's share lost: issued minus remaining supplier net), the
+      // same amount a self-bill generated after the refund leaves out, with
+      // the VAT treatment of the ISSUED supplier invoice. A proportional
+      // share of the customer total credited too much (BK150: 228.28 of 375
+      // for a 250 refund instead of 250).
+      const supplierNet = side === "supplier"
+        ? roundCreditMoney(Math.min(original.netAmount, Math.max(0, original.netAmount - remaining.netAmount))) : 0;
+      const targetNet = side === "supplier" ? supplierNet : original.netAmount - remaining.netAmount;
+      const targetVat = side === "supplier"
+        ? (original.netAmount > 0 ? roundCreditMoney(supplierNet * original.vatAmount / original.netAmount) : 0)
+        : original.vatAmount - remaining.vatAmount;
       const net = roundCreditMoney(targetNet - prior.reduce((sum, fact) => sum + fact.netAmount, 0));
       const vat = roundCreditMoney(targetVat - prior.reduce((sum, fact) => sum + fact.vatAmount, 0));
       if (side === "customer" && Math.abs(net + vat - delta) >= 0.005) {
@@ -2695,7 +2747,8 @@ export async function ensurePartialRefundCreditArtifacts(
       const currency = booking.payment.currency || "EUR";
       const description = buildPartialRefundDescription({ amount: delta, currency,
         date: booking.payment.refundedAt, reason: booking.payment.refundReason,
-        description: resolveInvoiceRefundDescription(booking, booking.payment.refundReason) });
+        description: resolveInvoiceRefundDescription(booking, booking.payment.refundReason),
+        timeZone: resolveBookingEmailTimeZone(booking as any, (booking as any).professional) });
       const artifact = await createManualInvoiceArtifact(bookingId, undefined, buildPartialRefundCreditInput({
         side, net, vat, vatRate: effectiveVatRateForCredit(net, vat, booking.payment.vatRate),
         reverseCharge: vat === 0 && Boolean(side === "customer" ? booking.payment.reverseCharge : getSupplierVatContext(booking, platform).reverseCharge),

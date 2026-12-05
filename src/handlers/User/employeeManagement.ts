@@ -634,8 +634,9 @@ export const acceptInvitation = async (req: Request, res: Response, next: NextFu
         }
 
         // Generate JWT token
+        // pwv: credential state this login checked (see generateToken).
         const token = jwt.sign(
-            { id: employee._id },
+            { id: employee._id, pwv: (employee as any).passwordChangedAt ? new Date((employee as any).passwordChangedAt).getTime() : 0 },
             process.env.JWT_SECRET!,
             { expiresIn: '7d' }
         );

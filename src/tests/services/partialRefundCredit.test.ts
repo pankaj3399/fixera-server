@@ -245,11 +245,13 @@ describe("ensurePartialRefundCreditArtifacts", () => {
     expect(fixXml).toContain("17.36");
     expect(fixXml).toContain("21.00");
 
-    // Supplier credit: same refund fraction of the supplier document (300 + 63 VAT).
+    // Supplier credit: the refund comes out of the professional's share, so
+    // the self-bill is credited the refund's net (17.36) with the issued
+    // supplier VAT, as a self-bill generated after the refund leaves out.
     const supText = pdfText(pdfBuffers[1]);
     expect(supText).toContain("SUP-2026-000001");
-    expect(supText).toContain("63.00");
-    expect(supText).toContain("52.07");
+    expect(supText).toContain("17.36");
+    expect(supText).toContain("21.01");
   });
 
   it("is idempotent: a retry never issues a second credit note", async () => {
@@ -320,7 +322,7 @@ describe("ensurePartialRefundCreditArtifacts", () => {
       },
       refundCreditLedger: [
         { side: 'customer', key: 're_first', refundAmount: 24.2, netAmount: 20, vatAmount: 4.2 },
-        { side: 'supplier', key: 're_first', refundAmount: 24.2, netAmount: 60, vatAmount: 12.6 },
+        { side: 'supplier', key: 're_first', refundAmount: 24.2, netAmount: 20, vatAmount: 4.2 },
       ],
     }));
     (doc as any).__settledPayments = [{ status: 'completed', stripePaymentIntentId: 'pi_paid',
@@ -337,7 +339,8 @@ describe("ensurePartialRefundCreditArtifacts", () => {
     const xmls = mocks.upload.mock.calls.filter(call => String(call[1]).endsWith('.xml')).map(call => (call[0] as Buffer).toString());
     expect(xmls).toHaveLength(2);
     expect(xmls[0]).toContain('<cbc:TaxInclusiveAmount currencyID="EUR">-12.10</cbc:TaxInclusiveAmount>');
-    expect(xmls[1]).toContain('<cbc:TaxInclusiveAmount currencyID="EUR">-36.30</cbc:TaxInclusiveAmount>');
+    // Supplier: the second refund's net (10) plus the issued 21 % VAT.
+    expect(xmls[1]).toContain('<cbc:TaxInclusiveAmount currencyID="EUR">-12.10</cbc:TaxInclusiveAmount>');
     mocks.upload.mockClear();
     expect(await ensurePartialRefundCreditArtifacts('booking-1')).toBe('credited');
     expect(mocks.upload).not.toHaveBeenCalled();
@@ -351,7 +354,7 @@ describe("ensurePartialRefundCreditArtifacts", () => {
     const firstFacts = [
       { side: 'customer', key: 're_first', refundAmount: 24.2, netAmount: 20, vatAmount: 4.2,
         invoiceNumber: 'FIX-CN-FIRST', invoiceUrl: 's3://first.pdf', invoiceUblUrl: 's3://first.xml', generatedAt: new Date('2026-10-29') },
-      { side: 'supplier', key: 're_first', refundAmount: 24.2, netAmount: 60, vatAmount: 12.6,
+      { side: 'supplier', key: 're_first', refundAmount: 24.2, netAmount: 20, vatAmount: 4.2,
         invoiceNumber: 'SUP-CN-FIRST', invoiceUrl: 's3://supplier-first.pdf', invoiceUblUrl: 's3://supplier-first.xml', generatedAt: new Date('2026-10-29') },
     ];
     const originalFacts = issuedFacts(firstFacts);
@@ -377,7 +380,8 @@ describe("ensurePartialRefundCreditArtifacts", () => {
     const xmls = mocks.upload.mock.calls.filter(call => String(call[1]).endsWith('.xml')).map(call => (call[0] as Buffer).toString());
     expect(xmls).toHaveLength(2);
     expect(xmls[0]).toContain('<cbc:TaxInclusiveAmount currencyID="EUR">-12.10</cbc:TaxInclusiveAmount>');
-    expect(xmls[1]).toContain('<cbc:TaxInclusiveAmount currencyID="EUR">-36.30</cbc:TaxInclusiveAmount>');
+    // Supplier: the second refund's net (10) plus the issued 21 % VAT.
+    expect(xmls[1]).toContain('<cbc:TaxInclusiveAmount currencyID="EUR">-12.10</cbc:TaxInclusiveAmount>');
     expect(mocks.peppol).toHaveBeenCalledTimes(pending ? 4 : 2);
     expect(mocks.download).toHaveBeenCalledTimes(pending ? 2 : 0);
     expect(mocks.invoiceSequence).toHaveBeenCalledTimes(2);
@@ -400,14 +404,15 @@ describe("ensurePartialRefundCreditArtifacts", () => {
     const doc = baseBooking(basePayment({ refundAmount: 36.3,
       invoiceSettlementBasis: {
         customer: { netAmount: 80, vatAmount: 16.8, totalWithVat: 96.8, refundAmount: 24.2 },
-        supplier: { netAmount: 240, vatAmount: 50.4, totalWithVat: 290.4, refundAmount: 24.2 },
+        supplier: { netAmount: 280, vatAmount: 58.8, totalWithVat: 338.8, refundAmount: 24.2 },
       },
     }));
     mocks.bookingFindById.mockImplementation(() => chainQuery(doc));
     expect(await ensurePartialRefundCreditArtifacts('booking-1')).toBe('credited');
     const xmls = mocks.upload.mock.calls.filter(call => String(call[1]).endsWith('.xml')).map(call => (call[0] as Buffer).toString());
     expect(xmls[0]).toContain('<cbc:TaxInclusiveAmount currencyID="EUR">-12.10</cbc:TaxInclusiveAmount>');
-    expect(xmls[1]).toContain('<cbc:TaxInclusiveAmount currencyID="EUR">-36.30</cbc:TaxInclusiveAmount>');
+    // Supplier: the second refund's net (10) plus the issued 21 % VAT.
+    expect(xmls[1]).toContain('<cbc:TaxInclusiveAmount currencyID="EUR">-12.10</cbc:TaxInclusiveAmount>');
   });
 
   it('#3 refuses to guess the covered amount of a legacy credit without facts', async () => {
@@ -448,7 +453,7 @@ describe("ensurePartialRefundCreditArtifacts", () => {
     expect(mocks.bookingFindOneAndUpdate).not.toHaveBeenCalled();
   });
 
-  it("credits both original invoice bases when a dust remainder rounds to zero", async () => {
+  it("credits the customer invoice and the refunded supplier share when a dust remainder rounds to zero", async () => {
     mocks.bookingFindById.mockImplementation(() =>
       chainQuery(baseBooking(basePayment({ refundAmount: 120.996, refundReason: "Dust" })))
     );
@@ -462,7 +467,8 @@ describe("ensurePartialRefundCreditArtifacts", () => {
     const pdfUploads = mocks.upload.mock.calls.filter((call) => String(call[1]).endsWith(".pdf"));
     expect(pdfUploads).toHaveLength(2);
     expect(pdfText(pdfUploads[0][0] as Buffer)).toContain("121.00");
-    expect(pdfText(pdfUploads[1][0] as Buffer)).toContain("363.00");
+    // The refund (100 net) comes out of the professional's share only.
+    expect(pdfText(pdfUploads[1][0] as Buffer)).toContain("121.00");
   });
 
   it('returns busy when another credit worker owns the claim', async () => {

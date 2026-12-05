@@ -66,7 +66,13 @@ describe("normalizeInvoiceBasis", () => {
     expect(basis.refund?.reason).toBe("Professional no-show");
     expect(basis.refund?.description).toBe("Admin approved partial");
     expect(basis.serviceTotal).toBeCloseTo(100, 2);
-    expect(basis.supplierScale).toBeCloseTo(100 / 121, 4);
+    // Point 5 round 5: no proportional scaling of the self-bill; the lines
+    // keep the pre-refund amount and the refund net is deducted from the
+    // professional's share.
+    expect(basis.preRefundServiceNet).toBe(100);
+    expect(basis.supplierScale).toBe(1);
+    expect(basis.refund?.net).toBeCloseTo(17.36, 2);
+    expect(basis.refund?.supplierNet).toBeCloseTo(17.36, 2);
   });
 
   it("still shows the refund block for sub-cent dust and floors the remainder", () => {

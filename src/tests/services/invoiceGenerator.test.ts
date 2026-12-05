@@ -452,3 +452,26 @@ describe('referral customer invoice and UBL accounting', () => {
     }
   });
 });
+
+describe("invoice PDF dates in the booking's time zone", () => {
+  it("prints a Brussels-midnight start as that local day, not the UTC day before", async () => {
+    const pdf = await generateInvoicePDF({
+      invoiceNumber: "FIX-2026-000099",
+      invoiceDate: new Date("2026-12-04T10:00:00.000Z"),
+      bookingNumber: "BK-TZ",
+      customer: { name: "Customer", email: "customer@example.com", country: "BE" },
+      professional: { name: "Professional", country: "BE" },
+      payment: { netAmount: 100, vatAmount: 21, vatRate: 21, totalWithVat: 121, currency: "EUR" },
+      serviceDescription: "Service",
+      // 2 Dec 00:00 and 3 Dec 00:00 Europe/Brussels.
+      actualStartDate: new Date("2026-12-01T23:00:00.000Z"),
+      actualEndDate: new Date("2026-12-02T23:00:00.000Z"),
+      timeZone: "Europe/Brussels",
+    });
+
+    const encodedText = concatenatePdfHexText(extractPdfStreamText(pdf));
+    expect(encodedText).toContain(Buffer.from("Actual start date: 02/12/2026").toString("latin1"));
+    expect(encodedText).toContain(Buffer.from("Actual end date: 03/12/2026").toString("latin1"));
+    expect(encodedText).not.toContain(Buffer.from("01/12/2026").toString("latin1"));
+  });
+});

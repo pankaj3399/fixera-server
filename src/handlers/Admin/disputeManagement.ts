@@ -15,6 +15,7 @@ import {
   ensureRefundInvoices,
   isBookingStarted,
   leavesBillableRemainder,
+  payOutPartialRefundRemainder,
   pruneFutureResourcePlanDays,
   retainPastBookingCalendar,
 } from '../../utils/refundFinalization';
@@ -98,6 +99,7 @@ import {
   validateImageFileBuffer,
   validateVideoFile,
 } from '../../utils/s3Upload';
+import { chargeTransferCapacity, floorMinorAmount } from '../../utils/chargeTransferCapacity';
 import { hasRecordedDispute, RECORDED_DISPUTE_FILTER } from '../../utils/bookingActivity';
 import { applyReschedulePlanReset } from '../../utils/applyReschedulePlanReset';
 
@@ -161,11 +163,16 @@ const transferResolvedExtraCostIfNeeded = async (resolvedBooking: any, finalExtr
     let transferCurrency = String(resolvedBooking.payment?.currency || paymentIntent.currency || 'EUR').toLowerCase();
     let sourceTransaction: string | undefined;
     let availableAmount = paymentIntent.amount_received || paymentIntent.amount || 0;
+    // Settlement units per charge unit (USD-settled EUR charge, etc.).
+    let settlementRatio = 1;
 
     if (paymentIntent.latest_charge) {
-      const latestCharge = typeof paymentIntent.latest_charge === 'string'
-        ? await stripe.charges.retrieve(paymentIntent.latest_charge, { expand: ['balance_transaction'] })
-        : paymentIntent.latest_charge;
+      // Always re-read with the balance transaction: the expanded charge of
+      // the intent only carries its id.
+      const latestCharge: any = await stripe.charges.retrieve(
+        typeof paymentIntent.latest_charge === 'string' ? paymentIntent.latest_charge : paymentIntent.latest_charge.id,
+        { expand: ['balance_transaction'] },
+      );
 
       sourceTransaction = latestCharge.id;
       if (latestCharge.currency) {
@@ -181,7 +188,9 @@ const transferResolvedExtraCostIfNeeded = async (resolvedBooking: any, finalExtr
         transferCurrency = balanceTransaction.currency.toLowerCase();
       }
       if (typeof balanceTransaction?.amount === 'number' && balanceTransaction.amount > 0) {
-        availableAmount = balanceTransaction.amount;
+        if (Number(latestCharge.amount) > 0) settlementRatio = balanceTransaction.amount / Number(latestCharge.amount);
+        // QA1 F1: what is left of the extra-cost charge after its refunds.
+        availableAmount = await chargeTransferCapacity(latestCharge, balanceTransaction.amount);
       }
     }
 
@@ -192,7 +201,11 @@ const transferResolvedExtraCostIfNeeded = async (resolvedBooking: any, finalExtr
         console.error(`[DISPUTE] Supplier VAT could not be resolved for booking ${resolvedBooking._id}:`, error?.message || error);
         return 0;
       });
-    const requestedAmount = convertToStripeAmount(finalExtraCostAmount + supplierExtraVat, transferCurrency);
+    // Booking-currency amount converted to the settlement currency, rounded
+    // down (QA1 F1), and never above what is left of the charge.
+    const requestedAmount = floorMinorAmount(
+      convertToStripeAmount(finalExtraCostAmount + supplierExtraVat, String(resolvedBooking.payment?.currency || paymentIntent.currency || 'EUR')) * settlementRatio,
+    );
     const transferAmount = Math.min(requestedAmount, availableAmount);
     if (transferAmount <= 0) {
       console.warn(`[DISPUTE] Extra-cost transfer amount for booking ${resolvedBooking._id} resolved to 0; skipping transfer.`);
@@ -967,6 +980,8 @@ export const resolveDispute = async (req: Request, res: Response) => {
               await retainPastBookingCalendar(resolvedBooking);
             }
             waitUntil(ensureRefundInvoices(String(resolvedBooking._id)));
+            // Point 5 round 5: the rest of the professional's share is paid out.
+            waitUntil(payOutPartialRefundRemainder(String(resolvedBooking._id)));
           } else {
             await releaseBookingCalendar(booking._id);
           }

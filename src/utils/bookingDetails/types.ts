@@ -513,6 +513,8 @@ export type PaymentRecordDto = {
   vatBreakdown: VatBreakdownLineDto[];
   platformCommission: number | null;
   professionalPayout: number | null;
+  /** Net payout after a partial refund (QA1 N4); null when there was none. */
+  professionalPayoutAfterRefund?: number | null;
   stripeFeeAmount: number | null;
   originalCurrency: string | null;
   fxRate: number | null;

@@ -301,7 +301,7 @@ describe("25a — repeat-buyer discount on the supplier self-bill", () => {
     expect(text).not.toContain("12.50");
   });
 
-  it("splits a refund-scaled supplier line without moving the net by a cent", async () => {
+  it("deducts a partial refund from the supplier line without moving the net by a cent", async () => {
     const plain = supplierBooking({ professionalPayout: 237.5 });
     const refunded = supplierBooking({
       professionalPayout: 237.5,
@@ -315,10 +315,15 @@ describe("25a — repeat-buyer discount on the supplier self-bill", () => {
       platform,
     });
     const facts = expectCompliantUbl(xml);
-    // Scale (316.11 - 100) / 316.11 applied to the discounted net 237.50.
-    const scale = 216.11 / 316.11;
-    expect(facts.taxExclusive).toBe(Math.round(237.5 * scale * 100) / 100);
-    expect(cents(facts.lines[0].amount - facts.allowances[0].amount)).toBe(cents(facts.taxExclusive));
+    // Point 5 round 5: the refund comes out of the professional's share as its
+    // own allowance: the net of the 100.00 customer refund (100 x 261.25 /
+    // 316.11 = 82.65) is deducted from 237.50, leaving 154.85.
+    expect(facts.taxExclusive).toBe(154.85);
+    expect(facts.allowances).toEqual([
+      expect.objectContaining({ reason: "Repeat buyer discount", amount: 12.5 }),
+      expect.objectContaining({ reason: "Refund", amount: 82.65 }),
+    ]);
+    expect(cents(facts.lines[0].amount - facts.allowances[0].amount - facts.allowances[1].amount)).toBe(cents(facts.taxExclusive));
     // Without the refund the split is the plain 250 / 12.50.
     const plainFacts = expectCompliantUbl(buildUblInvoiceXml(plain, "SUP-X", new Date(), { selfBilling: true, platform }));
     expect(plainFacts.allowances[0].amount).toBe(12.5);

@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import User, { IUser } from '../models/user';
 import connectToDatabase from '../config/db'; // Import your database connection
 import { isAdminUser, resolveBookingAdminAccess } from '../utils/bookingDetails/adminAccess';
+import { isSessionRevokedByPasswordChange } from '../utils/passwordReset';
 
 /**
  * Records whether an admin may read payment-area amounts, for the final JSON
@@ -38,7 +39,7 @@ export const protect = async (req: Request, res: Response, next: NextFunction) =
     }
 
     // 4. Verify the token
-    const decoded = jwt.verify(token, process.env.JWT_SECRET!) as { id: string };
+    const decoded = jwt.verify(token, process.env.JWT_SECRET!) as { id: string; iat?: number };
 
 
     // 6. Find user and exclude password
@@ -48,6 +49,14 @@ export const protect = async (req: Request, res: Response, next: NextFunction) =
       return res.status(401).json({ 
         success: false,
         msg: 'Your account is no longer available. Please sign in again.',
+        code: 'AUTH_REQUIRED'
+      });
+    }
+    // A password reset signs out every session issued before it.
+    if (isSessionRevokedByPasswordChange(decoded, user)) {
+      return res.status(401).json({
+        success: false,
+        msg: 'Your session has expired. Please sign in again.',
         code: 'AUTH_REQUIRED'
       });
     }
@@ -123,10 +132,11 @@ export const optionalProtect = async (
         : undefined);
     if (!token) return next();
 
-    const decoded = jwt.verify(token, process.env.JWT_SECRET!) as { id: string };
+    const decoded = jwt.verify(token, process.env.JWT_SECRET!) as { id: string; iat?: number };
     const user = await User.findById(decoded.id).select('-password');
     if (
       user &&
+      !isSessionRevokedByPasswordChange(decoded, user) &&
       !user.deletedAt &&
       !user.isAnonymized &&
       !['suspended', 'rejected'].includes(user.accountStatus || '')
@@ -169,7 +179,7 @@ export const authMiddleware = (allowedRoles: string[]) => {
       }
 
       // Verify token
-      const decoded = jwt.verify(token, process.env.JWT_SECRET!) as { id: string };
+      const decoded = jwt.verify(token, process.env.JWT_SECRET!) as { id: string; iat?: number };
 
       // Find user
       const user = await User.findById(decoded.id).select('-password');
@@ -179,6 +189,14 @@ export const authMiddleware = (allowedRoles: string[]) => {
           success: false,
           msg: 'Your account is no longer available. Please sign in again.',
           message: 'Your account is no longer available. Please sign in again.',
+          code: 'AUTH_REQUIRED'
+        });
+      }
+      if (isSessionRevokedByPasswordChange(decoded, user)) {
+        return res.status(401).json({
+          success: false,
+          msg: 'Your session has expired. Please sign in again.',
+          message: 'Your session has expired. Please sign in again.',
           code: 'AUTH_REQUIRED'
         });
       }

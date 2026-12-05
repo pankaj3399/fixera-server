@@ -92,6 +92,10 @@ vi.mock('../../../handlers/Stripe/payment', () => ({
   captureAndTransferPayment: vi.fn(),
   executeRefund: vi.fn(),
   RefundError: class RefundError extends Error {},
+  settleIfAlreadyPaid: vi.fn(async () => null),
+}));
+vi.mock('../../../models/platformSettings', () => ({
+  default: { getCurrentConfig: vi.fn(async () => ({ commissionPercent: 20 })) },
 }));
 
 vi.mock('../../../services/invoiceArtifacts', () => ({
@@ -383,6 +387,58 @@ describe('non-admin booking response serialization', () => {
     expect(res.body.success).toBe(true);
     expect(res.body.data.booking.payment.status).toBe('completed');
     expectNoRawDiagnostics(JSON.stringify(res.body));
+  });
+
+  // QA4 (round 5 N3): a milestone 2+ payment page reuses the open intent. That
+  // branch returned the raw booking (professional as a bare id), and the page
+  // replaced its booking with it: "Professional: N/A". It must be the same
+  // customer payload as GET /bookings/:id.
+  it('returns the populated customer booking when it reuses an open milestone intent', async () => {
+    const rawBooking = makeBooking({
+      status: 'booked',
+      professional: PROFESSIONAL_ID,
+      customer: 'customer-1',
+      payment: { status: 'pending', stripePaymentIntentId: 'pi_m2', stripeClientSecret: 'pi_m2_secret_x' },
+      milestonePayments: [
+        { title: 'Deposit', amount: 100, status: 'paid' },
+        { title: 'Phase 2', amount: 200, status: 'pending' },
+      ],
+      currentQuoteVersion: 1,
+      quoteVersions: [{
+        version: 1,
+        totalAmount: 300,
+        pricingLines: [{ name: 'Works', price: 300, vatRate: 21 }],
+        customerTotals: { commissionPercent: 20, professionalNetAmount: 300, customerNetAmount: 360, vatAmount: 75.6, totalWithVat: 435.6 },
+      }],
+    });
+    const populatedProfessional = { _id: PROFESSIONAL_ID, name: 'Sophie Dubois', username: 'qa-c-sophie', businessInfo: { companyName: 'Sophie BV' } };
+    const populated = { ...rawBooking, professional: populatedProfessional, project: { _id: 'project-1', title: 'Kitchen', extraOptions: [] } };
+    const populatedQuery = query(populated);
+    mocks.bookingFindById.mockReset();
+    mocks.bookingFindById.mockReturnValueOnce(query(rawBooking)).mockReturnValue(populatedQuery);
+
+    const res = response();
+    await ensurePaymentIntent(
+      { params: { bookingId: 'booking-1' }, body: {}, user: user('customer') } as any,
+      res as any
+    );
+
+    expect(res.body.success).toBe(true);
+    expect(res.body.data.clientSecret).toBe('pi_m2_secret_x');
+    const booking = res.body.data.booking;
+    expect(booking.professional.username).toBe('qa-c-sophie');
+    expect(populatedQuery.populate).toHaveBeenCalledWith('professional', expect.stringContaining('username'));
+    expect(populatedQuery.populate).toHaveBeenCalledWith('professional', expect.not.stringContaining('email'));
+    // The page's quote total comes from the recorded customer totals; the
+    // professional-side amounts and the commission rate stay withheld.
+    const version = booking.quoteVersions[0];
+    expect(version.customerTotals.totalWithVat).toBe(435.6);
+    expect(version.customerTotals.vatAmount).toBe(75.6);
+    expect(version.customerTotals.commissionPercent).toBeUndefined();
+    expect(version.customerTotals.professionalNetAmount).toBeUndefined();
+    expect(version.totalAmount).toBeUndefined();
+    expect(version.pricingLines[0].price).toBeUndefined();
+    expect(JSON.stringify(res.body)).not.toMatch(/commissionPercent/);
   });
 
   it('sanitizes the schedule response for the customer', async () => {

@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import mongoose from 'mongoose';
 import Payment from '../../models/payment';
+import Booking from '../../models/booking';
 import { captureAndTransferPayment } from '../Stripe/payment';
 import {
   createManualInvoiceArtifact,
@@ -10,9 +11,10 @@ import {
 } from '../../services/invoiceArtifacts';
 import { presignS3Url } from '../../utils/s3Upload';
 import { parseFlexibleNumber } from '../../utils/vatManagement';
-import { buildOversightTransferStatusExpression, canRetryTransfer, getTransferStatus } from '../../utils/paymentSafety';
+import { buildOversightTransferStatusExpression, canPayOutPartialRefundRemainder, canRetryTransfer, getTransferStatus } from '../../utils/paymentSafety';
 import { auditLog } from '../../utils/auditLogger';
 import { maskAnonymizedUser } from '../../utils/accountAnonymity';
+import { isPreCompletionStatus } from '../../utils/refundFinalization';
 
 class ManualInvoiceValidationError extends Error {
   readonly code = 'MANUAL_INVOICE_VALIDATION_ERROR';
@@ -59,6 +61,94 @@ const withPresignedInvoiceUrls = async <T extends Record<string, any>>(payment: 
     supplierInvoiceUblUrl,
     supplierCreditNoteUrl,
     supplierCreditNoteUblUrl,
+  };
+};
+
+// A milestone booking has one Payment row per milestone, but its FIX/SUP
+// invoice and credit notes are booking-level and live on booking.payment.
+const BOOKING_ARTIFACT_FIELDS = [
+  'invoiceNumber', 'invoiceUrl', 'invoiceUblUrl', 'invoiceGeneratedAt',
+  'supplierInvoiceNumber', 'supplierInvoiceUrl', 'supplierInvoiceUblUrl', 'supplierInvoiceGeneratedAt',
+  'peppolDispatchStatus', 'peppolDispatchReason', 'supplierPeppolDispatchStatus', 'supplierPeppolDispatchReason',
+  'creditNoteNumber', 'creditNoteUrl', 'creditNoteUblUrl', 'creditNoteGeneratedAt',
+  'supplierCreditNoteNumber', 'supplierCreditNoteUrl', 'supplierCreditNoteUblUrl', 'supplierCreditNoteGeneratedAt',
+  'creditNotePeppolDispatchStatus', 'creditNotePeppolDispatchReason',
+  'supplierCreditNotePeppolDispatchStatus', 'supplierCreditNotePeppolDispatchReason',
+] as const;
+
+const MILESTONE_BOOKING_SELECT = [
+  'status', 'milestonePayments.status',
+  'payment.status', 'payment.refundAmount', 'payment.milestonePayoutDue',
+  ...BOOKING_ARTIFACT_FIELDS.map((field) => `payment.${field}`),
+].join(' ');
+
+type MilestoneBookingState = {
+  status?: string;
+  milestonePayments?: Array<{ status?: string }>;
+  payment?: Record<string, any>;
+};
+
+const isMilestoneRow = (payment: { milestoneIndex?: number | null }) =>
+  typeof payment.milestoneIndex === 'number';
+
+const isIssuedInvoiceNumber = (value: unknown) =>
+  Boolean(value) && !String(value).startsWith('GENERATING-');
+
+/**
+ * Why a milestone booking may not be invoiced yet, or null when it may.
+ * Mirrors where the app itself issues the booking invoice: on completion
+ * (also after a dispute), after a partial refund that ended the booking, and
+ * after the payout of a booking ended by a refund request without cash.
+ */
+export const milestoneInvoiceRefusal = (booking: MilestoneBookingState | null | undefined): string | null => {
+  const payment = booking?.payment;
+  if (!booking || !payment?.status) return 'This booking has no payment to invoice.';
+  if (isIssuedInvoiceNumber(payment.invoiceNumber)) return null;
+  if (booking.status === 'completed') return null;
+  if (payment.milestonePayoutDue) {
+    return 'The paid milestones of this booking are not paid out yet. The booking invoice is issued after that payout.';
+  }
+  if (payment.status === 'partially_refunded' && Number(payment.refundAmount) > 0 && !isPreCompletionStatus(booking.status)) {
+    return null;
+  }
+  if (booking.status === 'cancelled' && payment.status !== 'refunded'
+    && (booking.milestonePayments || []).some((milestone) => milestone?.status === 'paid')) {
+    return null;
+  }
+  return 'This milestone booking is not finished yet. Its invoice covers the whole booking and is issued when the booking is completed.';
+};
+
+/**
+ * A full credit note on a milestone booking credits the booking invoice, so
+ * it is offered only after a full refund. Partial refunds get their partial
+ * credit notes from the refund flow.
+ */
+export const milestoneCreditNoteRefusal = (booking: MilestoneBookingState | null | undefined): string | null => {
+  const payment = booking?.payment;
+  if (!payment || !isIssuedInvoiceNumber(payment.invoiceNumber)) {
+    return 'Generate the booking invoice before creating a credit note';
+  }
+  if (payment.status !== 'refunded') {
+    return 'A milestone booking gets a full credit note only after a full refund. Partial refunds are credited by the refund flow.';
+  }
+  return null;
+};
+
+/** Shows the booking's documents on a milestone row and drops the booking internals. */
+const withBookingLevelArtifacts = <T extends Record<string, any>>(payment: T): T => {
+  const booking = payment.booking as MilestoneBookingState & Record<string, any> | undefined;
+  if (!booking || typeof booking !== 'object') return payment;
+  const { payment: bookingPayment, milestonePayments: _milestones, ...publicBooking } = booking;
+  if (!isMilestoneRow(payment)) return { ...payment, booking: publicBooking };
+  const artifacts: Record<string, unknown> = {};
+  for (const field of BOOKING_ARTIFACT_FIELDS) artifacts[field] = bookingPayment?.[field] ?? undefined;
+  return {
+    ...payment,
+    ...artifacts,
+    booking: publicBooking,
+    invoiceScope: 'booking',
+    canGenerateBookingInvoice: !isIssuedInvoiceNumber(bookingPayment?.invoiceNumber) && milestoneInvoiceRefusal(booking) === null,
+    canGenerateBookingCreditNote: milestoneCreditNoteRefusal(booking) === null,
   };
 };
 
@@ -110,7 +200,7 @@ export const getPayments = async (req: Request, res: Response) => {
 
     const [payments, totalCount, statusBreakdown] = await Promise.all([
       Payment.find(query)
-        .populate('booking', 'status bookingType bookingNumber createdAt')
+        .populate('booking', `bookingType bookingNumber createdAt ${MILESTONE_BOOKING_SELECT}`)
         .populate('customer', 'name email isAnonymized deletedAt')
         .populate('professional', 'name email businessInfo companyName isAnonymized deletedAt')
         .sort({ createdAt: -1 })
@@ -149,7 +239,7 @@ export const getPayments = async (req: Request, res: Response) => {
     ]);
 
     const paymentsWithSignedUrls = await Promise.all(
-      payments.map((payment) => withPresignedInvoiceUrls(payment))
+      payments.map((payment) => withPresignedInvoiceUrls(withBookingLevelArtifacts(payment)))
     ).then((rows) => rows.map((payment) => ({
       ...payment,
       customer: maskAnonymizedUser(payment.customer),
@@ -204,7 +294,14 @@ export const capturePayment = async (req: Request, res: Response) => {
       stripeTransferId: payment.stripeTransferId,
       metadata: payment.metadata,
     });
-    if (payment.status !== 'authorized' && !retryingFailedTransfer) {
+    // A partial-refund remainder that was never attempted is a first payout.
+    const payingRefundRemainder = !retryingFailedTransfer && canPayOutPartialRefundRemainder({
+      status: payment.status,
+      transferStatus,
+      stripeTransferId: payment.stripeTransferId,
+      metadata: payment.metadata,
+    });
+    if (payment.status !== 'authorized' && !retryingFailedTransfer && !payingRefundRemainder) {
       return res.status(400).json({
         success: false,
         msg: `Cannot release payment with status "${payment.status}". Only authorized payments or failed transfers can be released.`
@@ -239,11 +336,29 @@ export const capturePayment = async (req: Request, res: Response) => {
       });
     }
 
+    // Nothing left to pay (the refund took the professional's whole share):
+    // settled without a transfer, which is not a transfer or a retry.
+    if (result.outcome === 'no_transfer_due') {
+      return res.json({
+        success: true,
+        msg: "Nothing left to transfer: the refund covered the professional's share. The payout is recorded as settled.",
+        data: {
+          bookingId,
+          captureSucceeded: true,
+          transferSucceeded: false,
+          noTransferDue: true,
+          transferStatus: 'succeeded',
+        },
+      });
+    }
+
     return res.json({
       success: true,
       msg: retryingFailedTransfer
         ? 'Transfer retried and completed successfully'
-        : 'Payment captured and transferred successfully',
+        : payingRefundRemainder
+          ? 'Remaining payout transferred successfully'
+          : 'Payment captured and transferred successfully',
       data: {
         bookingId,
         captureSucceeded: true,
@@ -264,7 +379,9 @@ type PaymentArtifactOptions = {
   allowedStatuses: string[];
   statusErrorMessage: (status: string) => string;
   preValidate?: (payment: { status: string; invoiceNumber?: string }) => string | null;
-  generate: (bookingId: string, paymentId: string) => Promise<unknown>;
+  generate: (bookingId: string, paymentId?: string) => Promise<unknown>;
+  /** Booking-level check for a milestone row; its document is never written onto the row. */
+  milestoneRefusal: (booking: MilestoneBookingState | null) => string | null;
   failureMessage: string;
   successMessage: string;
   logLabel: string;
@@ -281,6 +398,21 @@ const withPaymentArtifact = async (req: Request, res: Response, options: Payment
     const payment = await Payment.findById(paymentId);
     if (!payment) {
       return res.status(404).json({ success: false, msg: 'Payment not found' });
+    }
+
+    if (isMilestoneRow(payment)) {
+      const booking = await Booking.findById(payment.booking).select(MILESTONE_BOOKING_SELECT).lean();
+      const refusal = options.milestoneRefusal(booking as MilestoneBookingState | null);
+      if (refusal) return res.status(400).json({ success: false, msg: refusal });
+      const bookingResult = await options.generate(payment.booking.toString());
+      if (!bookingResult) {
+        return res.status(400).json({ success: false, msg: options.failureMessage });
+      }
+      return res.json({
+        success: true,
+        msg: options.successMessage,
+        data: { ...(await withPresignedInvoiceUrls(bookingResult as Record<string, any>)), invoiceScope: 'booking' },
+      });
     }
 
     if (options.preValidate) {
@@ -326,6 +458,7 @@ export const generatePaymentInvoice = async (req: Request, res: Response) =>
     allowedStatuses: ['completed', 'authorized'],
     statusErrorMessage: (status) => `Cannot generate invoice for payment with status "${status}".`,
     generate: (bookingId, paymentId) => ensureBookingInvoiceArtifacts(bookingId, paymentId),
+    milestoneRefusal: milestoneInvoiceRefusal,
     failureMessage: 'Unable to generate invoice artifacts for this booking',
     successMessage: 'Invoice artifacts generated',
     logLabel: 'Failed to generate invoice artifacts',
@@ -341,6 +474,7 @@ export const generatePaymentCreditNote = async (req: Request, res: Response) =>
         ? null
         : 'Generate the original invoice before creating a credit note',
     generate: (bookingId, paymentId) => ensureCreditInvoiceArtifacts(bookingId, paymentId),
+    milestoneRefusal: milestoneCreditNoteRefusal,
     failureMessage: 'Unable to generate credit note for this booking',
     successMessage: 'Credit note artifacts generated',
     logLabel: 'Failed to generate credit note artifacts',

@@ -133,7 +133,7 @@ export const acceptAdminInvite = async (req: Request, res: Response, next: NextF
       });
     }
 
-    const jwtToken = generateToken(staff._id as mongoose.Types.ObjectId);
+    const jwtToken = generateToken(staff._id as mongoose.Types.ObjectId, (staff as any).passwordChangedAt);
     setTokenCookie(res, jwtToken);
 
     const adminRole = resolveAdminRole((staff as any).adminRole);
