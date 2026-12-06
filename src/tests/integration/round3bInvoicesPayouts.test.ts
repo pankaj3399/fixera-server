@@ -314,7 +314,7 @@ describeDb('round 3b invoices and payouts (disposable Mongo)', () => {
     const id = await seedRepeatBuyerBooking();
     stripeMocks.chargeRetrieve.mockResolvedValue(stripeCharge(`ch_${id}`, 30774));
     const result = await captureAndTransferPayment(String(id));
-    expect(result).toEqual({ success: true });
+    expect(result).toMatchObject({ success: true });
     // 236.02 + 21 % VAT. The extra cost already carried 10.00 + 2.10, so the
     // booking payout takes the remainder of one VAT rounding over the
     // self-bill (246.02 -> VAT 51.66): 297.68 - 12.10 - 236.02 = 49.56.
@@ -345,7 +345,7 @@ describeDb('round 3b invoices and payouts (disposable Mongo)', () => {
       },
     );
     stripeMocks.chargeRetrieve.mockResolvedValue(stripeCharge(`ch_${id}`, 30774));
-    expect(await captureAndTransferPayment(String(id))).toEqual({ success: true });
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: true });
     // 236.02 + 49.56 VAT. Before: 23749.
     expect(stripeMocks.transferCreate.mock.calls[0][0]).toMatchObject({ amount: 28558 });
     const booking = await loadForInvoice(id);
@@ -462,7 +462,7 @@ describeDb('round 3b invoices and payouts (disposable Mongo)', () => {
     stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => ({ id: intentId, latest_charge: { id: 'ch_m0' } }));
     stripeMocks.chargeRetrieve.mockImplementation(async (chargeId: string) =>
       stripeCharge(chargeId, chargeId === 'ch_m0' ? 13310 : 39930));
-    expect(await captureAndTransferPayment(String(id))).toEqual({ success: true });
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: true });
     // Before: a single transfer of 30000 (the last milestone, no VAT).
     expect(stripeMocks.transferCreate.mock.calls.map(([params]) => [params.source_transaction, params.amount])).toEqual([
       ['ch_m0', 12100],
@@ -608,7 +608,7 @@ describeDb('round 3b invoices and payouts (disposable Mongo)', () => {
   it('19D: after a completed payout, a reversed earlier milestone is paid again on retry', async () => {
     const id = await seedMilestoneQuotation();
     mockMilestoneCharges();
-    expect(await captureAndTransferPayment(String(id))).toEqual({ success: true });
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: true });
     const completed: any = await Booking.findById(id).lean();
     expect(completed.payment).toMatchObject({ status: 'completed', transferStatus: 'succeeded' });
     const milestone0Transfer = completed.milestonePayments[0].payoutTransferId;
@@ -622,7 +622,7 @@ describeDb('round 3b invoices and payouts (disposable Mongo)', () => {
     expect((await Booking.findById(id).lean() as any).milestonePayments[0].payoutReversedAt).toBeTruthy();
     stripeMocks.transferCreate.mockClear();
 
-    expect(await captureAndTransferPayment(String(id))).toEqual({ success: true });
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: true });
     // Only milestone 0 is paid again, under its new attempt identity; the
     // current (succeeded) transfer is not repeated.
     expect(stripeMocks.transferCreate.mock.calls.map(([params, options]) => [params.metadata?.type, params.amount, options.idempotencyKey]))
@@ -642,7 +642,7 @@ describeDb('round 3b invoices and payouts (disposable Mongo)', () => {
     stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => ({ id: intentId, latest_charge: { id: 'ch_m0' } }));
     stripeMocks.chargeRetrieve.mockImplementation(async (chargeId: string) =>
       stripeCharge(chargeId, chargeId === 'ch_m0' ? 13310 : 39930));
-    expect(await captureAndTransferPayment(String(id))).toEqual({ success: true });
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: true });
     const booking = await loadForInvoice(id);
     const fix = buildUblInvoiceXml(booking, 'FIX-19D', new Date(), { selfBilling: false, platform });
     expect(amount(fix, 'TaxExclusiveAmount')).toBe(440);

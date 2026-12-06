@@ -1,3 +1,4 @@
+import { rescheduleProposalTimeZone, resolveBookingEmailTimeZone, scheduleHasStartTime } from '../bookingEmailDates';
 import { retryPendingRefundInvoices } from '../refundFinalization';
 import Booking from '../../models/booking';
 import User from '../../models/user';
@@ -153,7 +154,7 @@ export async function runNotificationReminders(): Promise<ReminderJobCounts> {
     const bookings = await Booking.find({
       status: 'rescheduling_requested',
       'rescheduleRequest.status': 'pending',
-    }).select('_id customer professional notificationReminders rescheduleRequest').limit(200);
+    }).select('_id customer professional notificationReminders rescheduleRequest scheduleTimeZone bookingSnapshot.schedule.timeZone bookingSnapshot.parties.professional.timezone').limit(200);
 
     for (const booking of bookings) {
       const rem = booking.notificationReminders || {};
@@ -172,6 +173,11 @@ export async function runNotificationReminders(): Promise<ReminderJobCounts> {
             context: { bookingId: String(booking._id) },
           });
         } else if (professionalId) {
+          // Legacy bookings without a stored zone fall back to the
+          // professional's zone, as the original reschedule email did.
+          const professional: any = await User.findById(professionalId)
+            .select('businessInfo.timezone businessInfo.country')
+            .lean();
           await notify({
             userId: professionalId,
             eventKey: 'professional.reschedule_requested',
@@ -179,7 +185,18 @@ export async function runNotificationReminders(): Promise<ReminderJobCounts> {
             entityId: String(booking._id),
             ...(customerId ? { subjectUserId: customerId } : {}),
             meta: { reminder: true },
-            context: { bookingId: String(booking._id) },
+            context: {
+              bookingId: String(booking._id),
+              // The reminder email repeats the request's dates, in the
+              // booking's zone (round 5 item 7), instead of "TBD".
+              oldDate: (booking as any).rescheduleRequest?.previousSchedule?.scheduledStartDate,
+              newDate: (booking as any).rescheduleRequest?.proposedSchedule?.scheduledStartDate,
+              reason: (booking as any).rescheduleRequest?.reason,
+              timeZone: resolveBookingEmailTimeZone(booking as any, professional),
+              newTimeZone: rescheduleProposalTimeZone(booking as any, professional),
+              oldShowTime: scheduleHasStartTime((booking as any).rescheduleRequest?.previousSchedule),
+              newShowTime: scheduleHasStartTime((booking as any).rescheduleRequest?.proposedSchedule),
+            },
           });
         }
         await Booking.updateOne(

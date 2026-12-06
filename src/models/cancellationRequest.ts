@@ -72,6 +72,12 @@ export interface ICancellationRequest extends Document {
   denyReason?: string;
   refundAmount?: number;
   refundedAt?: Date;
+  /**
+   * Cash the last refund attempt of this request sent to the provider. A
+   * retry after the provider refunded but the ledger write failed replays
+   * this amount instead of recomputing it from the already-reduced balance.
+   */
+  refundCashAttempt?: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -139,6 +145,7 @@ const CancellationRequestSchema = new Schema<ICancellationRequest>(
     denyReason: { type: String, trim: true, maxlength: 500 },
     refundAmount: { type: Number, min: 0 },
     refundedAt: { type: Date },
+    refundCashAttempt: { type: Number, min: 0 },
   },
   { timestamps: true }
 );

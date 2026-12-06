@@ -36,6 +36,7 @@ import { resolveInvoiceCommissionPercent } from "../utils/invoiceCommission";
 import { commissionedExtraCostAmount, customerUnitPrice } from "../utils/customerPricing";
 import { getInvoicePayment } from "../utils/invoiceSettlement";
 import ServiceConfiguration from "../models/serviceConfiguration";
+import { formatBookingDocumentDate, resolveBookingEmailTimeZone } from "../utils/bookingEmailDates";
 
 interface InvoiceData {
   invoiceNumber: string;
@@ -92,6 +93,8 @@ interface InvoiceData {
   discounts?: { label: string; amount: number }[];
   actualStartDate?: Date;
   actualEndDate?: Date;
+  /** IANA zone the booking is planned in; dates print as that local day. */
+  timeZone?: string;
   /** Partial-refund facts, rendered as an original-total/refund block. */
   refund?: {
     date?: Date | string;
@@ -508,9 +511,10 @@ export async function generateInvoicePDF(data: InvoiceData): Promise<Buffer> {
       doc.text(data.serviceDescription || " ", 50, 300, { width: descriptionWidth });
 
       const dateLines = [
-        data.actualStartDate ? `Actual start date: ${new Date(data.actualStartDate).toLocaleDateString("en-GB")}` : undefined,
-        data.actualEndDate ? `Actual end date: ${new Date(data.actualEndDate).toLocaleDateString("en-GB")}` : undefined,
-      ].filter(Boolean);
+        data.actualStartDate ? formatBookingDocumentDate(data.actualStartDate, data.timeZone) : undefined,
+        data.actualEndDate ? formatBookingDocumentDate(data.actualEndDate, data.timeZone) : undefined,
+      ].map((label, index) => label ? `${index === 0 ? "Actual start date" : "Actual end date"}: ${label}` : undefined)
+        .filter(Boolean);
 
       // Bottom of the usable content area. The document's bottom margin already
       // reserves the footer band, so content simply stops at maxY/page bottom.
@@ -588,32 +592,29 @@ export async function generateInvoicePDF(data: InvoiceData): Promise<Buffer> {
         doc.y = rowY + 20;
       }
 
-      // Partial refund: the totals above are already reduced. Show the
-      // original total and the refund facts (date, amount, reason) so the
-      // invoice reads as the current template minus the refund.
+      // Partial refund (Point 5 round 5): one deduction line after the
+      // service and discount lines, so every line adds up to the total. The
+      // label wraps inside the description column (it used to run over the
+      // quantity and unit price columns); no separate "Original total" line.
       if (data.refund && data.refund.amount > 0) {
-        ensureSpace(64);
-        rowY = doc.y;
-        doc
-          .text("Original total", 50, rowY)
-          .text(formatCurrency(data.refund.originalTotal ?? 0, data.payment.currency), 450, rowY, { align: "right" });
-        doc.y = rowY + 20;
-        rowY = doc.y;
-        const refundDate = data.refund.date ? new Date(data.refund.date) : undefined;
-        const refundDateLabel = refundDate && !Number.isNaN(refundDate.getTime())
-          ? ` (${refundDate.toLocaleDateString("en-GB")})`
-          : "";
+        const refundDateText = formatBookingDocumentDate(data.refund.date, data.timeZone);
+        const refundDateLabel = refundDateText ? ` (${refundDateText})` : "";
         const refundLabel = `Refund${data.refund.reason ? `: ${data.refund.reason}` : ""}${refundDateLabel}`;
+        const refundRowHeight = Math.max(20, doc.heightOfString(refundLabel, { width: 300 }) + 6);
+        ensureSpace(refundRowHeight);
+        rowY = doc.y;
         doc
-          .text(refundLabel, 50, rowY)
-          .text(`-${formatCurrency(data.refund.amount, data.payment.currency)}`, 450, rowY, { align: "right" });
-        doc.y = rowY + 20;
+          .text(refundLabel, 50, rowY, { width: 300 })
+          .text(`-${formatCurrency(data.refund.amount, data.payment.currency)}`, 475, rowY, { align: "right", width: 75 });
+        doc.y = rowY + refundRowHeight;
         if (data.refund.description) {
-          ensureSpace(20);
+          doc.fontSize(9);
+          const descriptionHeight = doc.heightOfString(data.refund.description, { width: 300 }) + 6;
+          ensureSpace(descriptionHeight);
           rowY = doc.y;
-          doc.fontSize(9).text(data.refund.description, 50, rowY, { width: 500 });
+          doc.text(data.refund.description, 50, rowY, { width: 300 });
           doc.fontSize(10);
-          doc.y = rowY + 20;
+          doc.y = rowY + descriptionHeight;
         }
       }
 
@@ -869,7 +870,7 @@ export async function generateBookingInvoice(
     // charged milestone, so the full-scope quote pricing lines describe the
     // billed service instead.
     : basis.milestoneActive
-    ? scaleLineItemsToTotal(invoiceSettledServiceLines(booking).map(line => ({ ...line, amount: line.amount * sign })), basis.serviceNet * sign)
+    ? scaleLineItemsToTotal(invoiceSettledServiceLines(booking).map(line => ({ ...line, amount: line.amount * sign })), basis.preRefundServiceNet * sign)
     : basis.useQuotePricingLines && quotePricingLines.length > 0
     ? quotePricingLines
     : booking.payment.vatBreakdown?.length
@@ -1171,10 +1172,22 @@ export async function generateBookingInvoice(
   if (selfBilling && supplierRepeatDiscountShown > 0) {
     discounts.push({ label: "Repeat buyer discount", amount: supplierRepeatDiscountShown * sign });
   }
+  // Point 5 round 5: a partial refund comes out of the professional's share:
+  // the self-bill keeps the professional's price and deducts the refund
+  // (375 - 250 = 125); Fixtract keeps its commission.
+  const supplierRefundNet = !manualLines?.length && !exactCredit && basis.refund
+    ? roundInvoiceMoney(basis.refund.supplierNet)
+    : 0;
   const supplierTotals = calculateInvoiceSideTotals({
-    lines: supplierRepeatDiscountShown > 0 && !manualLines?.length
-      ? [...supplierLines, { description: "Repeat buyer discount", amount: -supplierRepeatDiscountShown * sign, vatRate: supplierVatRate }]
-      : supplierLines,
+    lines: [
+      ...supplierLines,
+      ...(supplierRepeatDiscountShown > 0 && !manualLines?.length
+        ? [{ description: "Repeat buyer discount", amount: -supplierRepeatDiscountShown * sign, vatRate: supplierVatRate }]
+        : []),
+      ...(supplierRefundNet > 0
+        ? [{ description: "Refund", amount: -supplierRefundNet * sign, vatRate: supplierVatRate }]
+        : []),
+    ],
     reverseCharge: supplierReverseCharge,
     vatRate: supplierVatRate,
     vatLabel: supplierVatDecision.vatLabel,
@@ -1276,7 +1289,9 @@ export async function generateBookingInvoice(
         // no rescaling, no plug or adjustment lines.
         ? quoteLines.map((line) => ({ ...line }))
         : (() => {
-          const customerServiceNet = basis.serviceNet * sign;
+          // Point 5 round 5: the lines show the service before the refund;
+          // the refund follows as its own line, so all lines add up to the total.
+          const customerServiceNet = basis.preRefundServiceNet * sign;
           const quoteSourceTotal = quoteLines.reduce((sum, line) => sum + Math.abs(Number(line.amount) || 0), 0);
           const sourceIsCustomerNet = Math.abs(quoteSourceTotal - Math.abs(customerServiceNet)) < 0.02;
           const customerScale = sourceIsCustomerNet || supplierServiceNet <= 0
@@ -1343,6 +1358,7 @@ export async function generateBookingInvoice(
     discounts,
     actualStartDate: booking.actualStartDate,
     actualEndDate: booking.actualEndDate,
+    timeZone: resolveBookingEmailTimeZone(booking as any, booking.professional as any),
     selfBilling,
     issuer,
 
@@ -1363,10 +1379,11 @@ export async function generateBookingInvoice(
     refund: !exactCredit && basis.refund
       ? {
           date: basis.refund.date,
-          amount: basis.refund.amount,
+          // The lines are net amounts: the refund line deducts its net and the
+          // VAT line carries the VAT on the remaining (post-refund) amount.
+          amount: selfBilling ? supplierRefundNet : roundInvoiceMoney(basis.refund.net),
           reason: basis.refund.reason,
           description: basis.refund.description,
-          originalTotal: roundInvoiceMoney(basis.serviceTotal + basis.refund.amount) + extraCostGross,
         }
       : undefined,
   };

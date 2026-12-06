@@ -12,11 +12,19 @@ export type InvoiceRefundBasis = {
   description?: string;
   date?: Date | string;
   supplierScale: number;
+  /**
+   * Amount the refund takes off the professional's share (Point 5 round 5):
+   * the net of the customer refund, never more than the recorded payout.
+   * Fixtract keeps its commission on a partial refund.
+   */
+  supplierNet: number;
 };
 
 export type NormalizedInvoiceBasis = {
   /** Full service net (milestone-aware), reduced by a partial refund. Unsigned. */
   serviceNet: number;
+  /** Service net before a partial refund: the invoice lines show it, the refund follows as its own line. */
+  preRefundServiceNet: number;
   serviceVat: number;
   serviceTotal: number;
   /** Recorded professional payout before any refund; null on legacy non-milestone rows. */
@@ -27,7 +35,11 @@ export type NormalizedInvoiceBasis = {
   useQuotePricingLines: boolean;
   /** Present only for a partial refund (remaining total still positive). */
   refund?: InvoiceRefundBasis;
-  /** Factor the supplier-side lines must be scaled by (1 without a refund). */
+  /**
+   * Factor the supplier-side lines are scaled by. Always 1 since round 5: the
+   * refund is its own line deducted from the professional's price (it used to
+   * scale the self-bill by the customer's remaining share, 375 -> 146.72).
+   */
   supplierScale: number;
   /** This invoice uses recorded milestone settlements. */
   milestoneActive: boolean;
@@ -95,8 +107,9 @@ export const normalizeInvoiceBasis = (
       supplierServiceNet = null;
     }
   }
+  const preRefundServiceNet = serviceNet;
   let refund: InvoiceRefundBasis | undefined;
-  let supplierScale = 1;
+  const supplierScale = 1;
   const refundFacts = invoiceRefundFacts(booking);
   const refundAmount = roundMoney(refundFacts.reduce((sum, fact) => sum + fact.amount, 0));
   // Admit any positive refund up to the service total (plus float dust): the
@@ -131,15 +144,18 @@ export const normalizeInvoiceBasis = (
       reason,
       description,
       date: (payment.refundedAt as Date | string | undefined),
-      supplierScale: adjusted.supplierScale,
+      supplierScale: 1,
+      supplierNet: roundMoney(supplierServiceNet != null
+        ? Math.min(adjusted.refundNet, Math.max(0, supplierServiceNet))
+        : adjusted.refundNet),
     };
     serviceNet = adjusted.netAmount;
     serviceVat = adjusted.vatAmount;
     serviceTotal = adjusted.totalWithVat;
-    supplierScale = adjusted.supplierScale;
   }
   return {
     serviceNet,
+    preRefundServiceNet,
     serviceVat,
     serviceTotal,
     supplierServiceNet,

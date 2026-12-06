@@ -7,6 +7,7 @@ import {
   isSupportKind,
   normalizeSupportLocale,
   normalizeSupportReason,
+  isSupportReasonAllowedForUserType,
   type SupportKind,
 } from "../../constants/support";
 import { UserFacingError } from "../../utils/appErrors";
@@ -125,6 +126,14 @@ export async function createSupportItemForUser(params: {
     throw new UserFacingError(
       400,
       "Choose one of the support reasons.",
+      "VALIDATION",
+      "reason",
+    );
+  }
+  if (!isSupportReasonAllowedForUserType(reason, role)) {
+    throw new UserFacingError(
+      400,
+      "This reason is only available for professional accounts. Choose another reason.",
       "VALIDATION",
       "reason",
     );

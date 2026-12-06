@@ -271,6 +271,8 @@ describeDb('round 3b #22b x #23c: hour-mode reschedule re-plans in Brussels time
     expect(requested.json.mock.calls[0]?.[0]).toMatchObject({ success: true });
     const pending: any = await Booking.findById(bookingId).lean();
     expect(new Date(pending.rescheduleRequest.proposedSchedule.scheduledStartDate).toISOString()).toBe('2026-10-26T11:00:00.000Z');
+    // CodeRabbit round 5: the proposal keeps the zone its start was built in.
+    expect(pending.rescheduleRequest.proposedSchedule.scheduleTimeZone).toBe(TZ);
 
     const accepted = response();
     await respondToBookingReschedule({ params: { bookingId: String(bookingId) }, body: { action: 'accept' }, user: { _id: String(customer) } } as any, accepted as any);
@@ -281,6 +283,7 @@ describeDb('round 3b #22b x #23c: hour-mode reschedule re-plans in Brussels time
     expect(saved.scheduledExecutionEndDate.toISOString()).toBe('2026-10-26T13:00:00.000Z');
     expect(saved.scheduledBufferEndDate.toISOString()).toBe('2026-10-26T14:00:00.000Z');
     expect(saved.scheduledStartTime).toBe('12:00');
+    expect(saved.scheduleTimeZone).toBe(TZ);
     expect(DateTime.fromJSDate(saved.scheduledStartDate).setZone(TZ).toFormat('HH:mm')).toBe('12:00');
     expect(DateTime.fromJSDate(saved.scheduledExecutionEndDate).setZone(TZ).toFormat('HH:mm')).toBe('14:00');
     // Re-planned like a new booking: the busy professional is replaced by the

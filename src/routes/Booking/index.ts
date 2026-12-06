@@ -17,6 +17,7 @@ import {
 import {
   respondToQuoteWithPayment,
   ensurePaymentIntent,
+  reconcileBookingPayments,
   updateBookingStatusWithPayment,
   setBookingSchedule,
   requestBookingReschedule,
@@ -91,6 +92,8 @@ router.get('/:bookingId/discount-preview', getDiscountPreview);
 // Respond to quote (accept/reject) - Customer only - WITH PAYMENT INTEGRATION
 router.post('/:bookingId/respond', respondToQuoteWithPayment);
 router.post('/:bookingId/payment-intent', ensurePaymentIntent);
+// 19E: customer/professional re-check of the booking's payments against Stripe
+router.post('/:bookingId/payments/reconcile', reconcileBookingPayments);
 // FT2-4B: payment page back button (unpaid wizard checkout only)
 router.post('/:bookingId/checkout/abandon', abandonCheckout);
 router.post('/:bookingId/schedule', setBookingSchedule);

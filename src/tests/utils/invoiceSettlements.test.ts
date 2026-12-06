@@ -48,7 +48,8 @@ describe('recorded invoice settlements', () => {
     const basis = normalizeInvoiceBasis(doc, 0);
     expect(basis.serviceNet).toBe(75);
     expect(basis.serviceTotal).toBe(75);
-    expect((basis as any).supplierServiceNet * basis.supplierScale).toBe(75);
+    // Point 5 round 5: the refund is deducted from the professional's share.
+    expect((basis as any).supplierServiceNet - basis.refund!.supplierNet).toBe(75);
   });
   it('blocks an incomplete historical settlement instead of guessing from the latest slice', () => {
     const doc: any = booking([row(1, 500)]);

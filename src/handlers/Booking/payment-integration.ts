@@ -3,6 +3,7 @@
  * Extends booking handlers with Stripe payment functionality
  */
 
+import { rescheduleProposalTimeZone, resolveBookingEmailTimeZone, scheduleHasStartTime } from '../../utils/bookingEmailDates';
 import { Request, Response } from 'express';
 import mongoose from 'mongoose';
 import { stripe } from '../../services/stripe';
@@ -13,7 +14,7 @@ import Booking, { BookingStatus } from '../../models/booking';
 import { findOpenCheckoutForCustomer, hydrateCheckoutBooking, populateCheckoutBooking } from '../../utils/checkoutSession';
 import Project from '../../models/project';
 import PlatformSettings from '../../models/platformSettings';
-import { createPaymentIntent, captureAndTransferPayment, executeRefund, RefundError } from '../Stripe/payment';
+import { createPaymentIntent, captureAndTransferPayment, executeRefund, RefundError, settleIfAlreadyPaid } from '../Stripe/payment';
 import { computeGrossBookingAmount } from '../../utils/payment';
 import { processReferralCompletion } from '../../utils/referralSystem';
 import { updateProfessionalLevel } from '../../utils/professionalLevelSystem';
@@ -54,7 +55,9 @@ import {
 } from '../../utils/support/bookingCalendar';
 import User from '../../models/user';
 import WarrantyClaim from '../../models/warrantyClaim';
-import { bookingForRequest } from '../../utils/invoiceVisibility';
+import { bookingForRequest, bookingForViewer } from '../../utils/invoiceVisibility';
+import { bookingWithCustomerProjectPrices } from '../../utils/customerPriceView';
+import { getCheckoutCommissionPercent } from '../../utils/checkoutCommission';
 
 const REFUNDABLE_PAYMENT_STATUSES = new Set(['authorized', 'completed', 'partially_refunded']);
 
@@ -1062,6 +1065,41 @@ export const updateBookingStatusWithPayment = async (req: Request, res: Response
 /**
  * Ensure a payment intent exists for a booking (customer-triggered)
  */
+/**
+ * The booking that a payment-intent response hands to the customer's payment
+ * page. The page replaces its booking state with it, so it must be the same
+ * customer payload as GET /bookings/:id: participants populated with the
+ * customer-safe fields (the professional's username for the summary) and the
+ * customer price projection. Without this, reusing an open intent (milestone
+ * 2+) returned the raw booking and the page lost the professional's name.
+ */
+const CUSTOMER_PROFESSIONAL_FIELDS = '_id name username businessInfo.companyName businessInfo.description businessInfo.website businessInfo.city businessInfo.country businessInfo.timezone businessInfo.postalCode timeZone isAnonymized deletedAt';
+const CUSTOMER_PROJECT_FIELDS = 'title description pricing category service team timeMode priceModel rfqQuestions postBookingQuestions professionalId extraOptions termsConditions subprojects minResources minOverlapPercentage executionDuration';
+
+export const paymentPageBooking = async (rawBookingId: unknown, userId: string, fallback: any, hadCheckout: boolean) => {
+  const bookingId = String(rawBookingId);
+  let loaded: any = null;
+  if (hadCheckout) {
+    const openCheckout = await findOpenCheckoutForCustomer(bookingId, userId);
+    loaded = openCheckout ? await populateCheckoutBooking(openCheckout) : null;
+  }
+  // A checkout promoted to its Booking during this request is no longer open:
+  // return the promoted Booking, never the pre-promotion checkout snapshot.
+  if (!loaded) {
+    const promoted: any = await Booking.findById(bookingId)
+      .populate('customer', 'name username email phone customerType location businessName timeZone isAnonymized deletedAt')
+      .populate('professional', CUSTOMER_PROFESSIONAL_FIELDS)
+      .populate('project', CUSTOMER_PROJECT_FIELDS);
+    const ownerId = promoted?.customer?._id?.toString?.() || promoted?.customer?.toString?.();
+    loaded = promoted && ownerId === String(userId) ? promoted : null;
+  }
+  const booking = loaded || fallback;
+  return bookingForViewer(
+    await bookingWithCustomerProjectPrices(booking, 'customer', getCheckoutCommissionPercent),
+    'customer',
+  );
+};
+
 export const ensurePaymentIntent = async (req: Request, res: Response) => {
   try {
     const { bookingId } = req.params;
@@ -1109,7 +1147,7 @@ export const ensurePaymentIntent = async (req: Request, res: Response) => {
         data: {
           message: 'Payment already processed',
           paymentStatus: booking.payment.status,
-          booking: bookingForRequest(booking, (req as any).user),
+          booking: await paymentPageBooking(bookingId, userId, booking, Boolean(checkout)),
           shouldRedirect: true,
           redirectTo: `/bookings/${bookingId}/payment/success`
         }
@@ -1155,6 +1193,28 @@ export const ensurePaymentIntent = async (req: Request, res: Response) => {
     const existingOriginalAmount = booking.payment?.discount?.originalAmount ?? booking.payment?.netAmount ?? 0;
     const amountMatches = hasMilestones || Math.abs(expectedGrossAmount - existingOriginalAmount) < 0.01;
 
+    // 19E round 5: an open checkout the customer already paid is applied and
+    // the customer goes to the confirmation, never back to the form.
+    const alreadyPaid = !checkout && booking.payment?.status === 'pending'
+      ? await settleIfAlreadyPaid(booking.payment.stripePaymentIntentId)
+      : null;
+    if (alreadyPaid === 'paid') {
+      return res.json({
+        success: true,
+        data: {
+          message: 'Payment already received',
+          booking: await paymentPageBooking(bookingId, userId, booking, Boolean(checkout)),
+          shouldRedirect: true,
+          redirectTo: `/bookings/${bookingId}/payment/success`,
+        },
+      });
+    }
+    if (alreadyPaid === 'processing') {
+      return res.status(409).json({
+        success: false,
+        error: { code: 'PAYMENT_PROCESSING', message: 'Your previous payment is still being processed. Try again in a moment.' },
+      });
+    }
     if (
       booking.payment?.stripeClientSecret &&
       booking.payment.status === 'pending' &&
@@ -1166,7 +1226,7 @@ export const ensurePaymentIntent = async (req: Request, res: Response) => {
         success: true,
         data: {
           clientSecret: booking.payment.stripeClientSecret,
-          booking: bookingForRequest(booking, (req as any).user)
+          booking: await paymentPageBooking(bookingId, userId, booking, Boolean(checkout))
         }
       });
     }
@@ -1178,25 +1238,32 @@ export const ensurePaymentIntent = async (req: Request, res: Response) => {
       requestedCodeLabel
     );
     if (!paymentResult.success) {
+      if (paymentResult.error?.code === 'PAYMENT_ALREADY_RECEIVED') {
+        // 19E round 5: the open checkout was already paid; never show the
+        // payment form again.
+        const settledBooking: any = await paymentPageBooking(bookingId, userId, booking, Boolean(checkout));
+        return res.json({
+          success: true,
+          data: {
+            message: 'Payment already received',
+            paymentStatus: settledBooking?.payment?.status,
+            booking: settledBooking,
+            shouldRedirect: true,
+            redirectTo: `/bookings/${bookingId}/payment/success`,
+          },
+        });
+      }
       return res.status(400).json({
         success: false,
         error: paymentResult.error
       });
     }
 
-    const refreshedCheckout = checkout ? await findOpenCheckoutForCustomer(bookingId, userId) : null;
-    const refreshedBooking = refreshedCheckout
-      ? await populateCheckoutBooking(refreshedCheckout)
-      : await Booking.findById(bookingId)
-        .populate('customer', 'name email phone customerType location isAnonymized deletedAt')
-        .populate('professional', 'name email username businessInfo isAnonymized deletedAt')
-        .populate('project', 'title description pricing category service professionalId extraOptions postBookingQuestions');
-
     return res.json({
       success: true,
       data: {
         clientSecret: paymentResult.clientSecret,
-        booking: bookingForRequest(refreshedBooking || booking, (req as any).user)
+        booking: await paymentPageBooking(bookingId, userId, booking, Boolean(checkout))
       }
     });
   } catch (error: any) {
@@ -1397,6 +1464,8 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
             bookingId: String(booking._id),
             customerName: customer?.name,
             scheduledStart: (updatedBooking as any).scheduledStartDate,
+            timeZone: resolveBookingEmailTimeZone(updatedBooking as any, professional),
+            showTime: scheduleHasStartTime(updatedBooking as any),
           },
         });
       }
@@ -1542,6 +1611,9 @@ export const requestBookingReschedule = async (req: Request, res: Response) => {
         scheduledEndTime: proposedSchedule.data.scheduledEndTime,
         assignedTeamMembers: proposedSchedule.data.assignedTeamMembers,
         resourcePlan: proposedSchedule.data.resourcePlan,
+        // The zone the proposed start was built in: emails print it in that
+        // zone and accepting the proposal moves the booking to it.
+        ...(proposedSchedule.data.scheduleTimeZone ? { scheduleTimeZone: proposedSchedule.data.scheduleTimeZone } : {}),
       },
     } as any;
     booking.statusHistory = booking.statusHistory || [];
@@ -1563,6 +1635,14 @@ export const requestBookingReschedule = async (req: Request, res: Response) => {
       const professional = booking.professional as any;
       const oldDate = booking.rescheduleRequest?.previousSchedule?.scheduledStartDate;
       const newDate = booking.rescheduleRequest?.proposedSchedule?.scheduledStartDate;
+      // Emails print these in the booking's zone; day-mode starts (no start
+      // time) show the date only (round 5 item 7).
+      const dateFormat = {
+        timeZone: resolveBookingEmailTimeZone(booking as any, professional),
+        newTimeZone: rescheduleProposalTimeZone(booking as any, professional),
+        oldShowTime: scheduleHasStartTime(booking.rescheduleRequest?.previousSchedule as any),
+        newShowTime: scheduleHasStartTime(booking.rescheduleRequest?.proposedSchedule as any),
+      };
       // Notify the party who must respond (not the requester)
       if (isProfessional && customerId) {
         await notify({
@@ -1576,6 +1656,7 @@ export const requestBookingReschedule = async (req: Request, res: Response) => {
             professionalName: getProfessionalDisplayName(professional),
             oldDate,
             newDate,
+            ...dateFormat,
             reason: normalizedReason,
             ...(normalizedDescription ? { description: normalizedDescription } : {}),
           },
@@ -1592,6 +1673,7 @@ export const requestBookingReschedule = async (req: Request, res: Response) => {
             customerName: customer?.name,
             oldDate,
             newDate,
+            ...dateFormat,
             reason: normalizedReason,
             ...(normalizedDescription ? { description: normalizedDescription } : {}),
           },
@@ -1722,6 +1804,9 @@ export const respondToBookingReschedule = async (req: Request, res: Response) =>
       if (responseNote !== undefined) booking.rescheduleRequest!.responseNote = responseNote;
       booking.rescheduleRequest!.status = 'accepted';
       const previousResourcePlan = booking.resourcePlan;
+      // The accepted start was built in the proposal's zone; keep reading it
+      // in that zone (emails, reminders, documents).
+      if ((proposedSchedule as any).scheduleTimeZone) booking.scheduleTimeZone = (proposedSchedule as any).scheduleTimeZone;
       applyScheduleFields(booking, proposedSchedule || {});
       // Client bug list #9b: the new start date overrules earlier manual
       // planning (day-mode only; hour-mode planning stays untouched).
@@ -2060,5 +2145,46 @@ export const extendBookingExecution = async (req: Request, res: Response) => {
     }
     console.error('Error extending booking execution:', error);
     return res.status(500).json({ success: false, error: { code: 'SERVER_ERROR', message: "We couldn't extend the execution date. Please try again." } });
+  }
+};
+
+/**
+ * POST /api/bookings/:bookingId/payments/reconcile
+ *
+ * 19E round 5: the customer or the professional (or an admin) re-checks the
+ * booking's payments against Stripe without an admin: a charge that succeeded
+ * but was not recorded is recorded, a milestone marked paid without a charge
+ * is reopened so the customer can pay it. Idempotent.
+ */
+export const reconcileBookingPayments = async (req: Request, res: Response) => {
+  try {
+    const { bookingId } = req.params;
+    const user = (req as any).user;
+    const userId = user?._id?.toString();
+    if (!userId) {
+      return res.status(401).json({ success: false, error: { code: 'UNAUTHORIZED', message: 'Authentication required' } });
+    }
+    if (!mongoose.Types.ObjectId.isValid(String(bookingId))) {
+      return res.status(400).json({ success: false, error: { code: 'INVALID_BOOKING_ID', message: 'Invalid booking id' } });
+    }
+    const booking = await Booking.findById(bookingId).select('customer professional project');
+    if (!booking) {
+      return res.status(404).json({ success: false, error: { code: 'BOOKING_NOT_FOUND', message: 'Booking not found' } });
+    }
+    // A project booking can carry its professional on the project only; the
+    // same resolver as the other handlers (direct assignment first).
+    const isParty = booking.customer?.toString() === userId || (await getProfessionalId(booking)) === userId;
+    if (!isParty && user?.role !== 'admin' && user?.isAdmin !== true) {
+      return res.status(403).json({ success: false, error: { code: 'UNAUTHORIZED', message: 'Not authorized' } });
+    }
+    const { reconcileMilestonePayments } = await import('../../utils/milestonePaymentReconcile');
+    const outcome = await reconcileMilestonePayments(String(booking._id));
+    return res.json({ success: true, data: outcome });
+  } catch (error: any) {
+    console.error('Error reconciling booking payments:', error);
+    return res.status(500).json({
+      success: false,
+      error: { code: 'SERVER_ERROR', message: "We couldn't complete this request. Please try again." },
+    });
   }
 };

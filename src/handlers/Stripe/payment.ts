@@ -6,11 +6,13 @@
 import { Request, Response } from 'express';
 import { waitUntil } from '@vercel/functions';
 import mongoose from 'mongoose';
+import { randomUUID } from 'crypto';
 import Stripe from 'stripe';
 import { stripe, STRIPE_CONFIG } from '../../services/stripe';
 import Booking from '../../models/booking';
 import User from '../../models/user';
 import Payment from '../../models/payment';
+import StripeEvent from '../../models/stripeEvent';
 import { paymentRowFilter } from '../../utils/paymentRowFilter';
 import {
   buildPaymentIntentIdempotencyKey,
@@ -33,6 +35,7 @@ import {
 import { getCheckoutCommissionPercent } from '../../utils/checkoutCommission';
 import { buildMilestoneChargePlan } from '../../utils/milestoneCharges';
 import { canRetryTransfer, getTransferStatus, requireProfessionalPayout } from '../../utils/paymentSafety';
+import { chargeTransferCapacity, floorMinorAmount } from '../../utils/chargeTransferCapacity';
 import { resolveSupplierPayoutVatRate, supplierVatOn, type SupplierPayoutVatRate } from '../../utils/supplierPayoutVat';
 import { UserFacingError } from '../../utils/appErrors';
 import { markRedemptionReservationBound, pointsReservationKey as pointsReservationKey_, releaseRedemptionPointsSafely, reserveRedemptionPoints } from '../../utils/pointsSystem';
@@ -46,11 +49,12 @@ import {
   recordBasePaymentRefund,
 } from '../../utils/paymentRefundLedger';
 import { summarizeBaseRefunds } from '../../utils/paymentRefunds';
-import { isBookingStarted, preparePartialRefundCancellation } from '../../utils/refundFinalization';
+import { isBookingStarted, leavesBillableRemainder, preparePartialRefundCancellation } from '../../utils/refundFinalization';
 import { calculateAutoDiscount, validateDiscountCode, MINIMUM_PAYMENT_AMOUNT } from '../../utils/discountEngine';
 // deductPoints moved to webhook handler (handlePaymentIntentSucceeded)
 import { calculateDiscountedPayouts } from '../../utils/discountEngine';
 import { recordPaymentDiscountSnapshot } from '../../utils/paymentDiscountLedger';
+import { acquireRefundLease, noLiveRefundLease, releaseRefundLease } from '../../utils/refundLease';
 import { commissionedPricingLines, commissionedQuoteAmount } from '../../utils/customerPricing';
 import { auditLog } from '../../utils/auditLogger';
 import { notifyBookingPaymentConfirmed } from '../../utils/notifications/bookingPaymentNotify';
@@ -86,8 +90,10 @@ const ALLOWED_PAYMENT_OVERRIDE_KEYS = new Set([
   'totalWithVat',
   'reverseCharge',
   'vatBreakdown',
+  'discount',
   'platformCommission',
   'professionalPayout',
+  'professionalPayoutAfterRefund',
   'stripePaymentIntentId',
   'stripeChargeId',
   'stripeTransferId',
@@ -100,6 +106,8 @@ const ALLOWED_PAYMENT_OVERRIDE_KEYS = new Set([
   'authorizedAt',
   'capturedAt',
   'transferredAt',
+  'transferAmount',
+  'transferCurrency',
   'refundedAt',
   'canceledAt',
   'invoiceNumber',
@@ -143,6 +151,15 @@ const ALLOWED_PAYMENT_OVERRIDE_KEYS = new Set([
   'extraCostTransferFailureReason',
   'extraCostTransferAttemptedAt',
 ]);
+
+/** The public part of a checkout's discount snapshot, as stored on its Payment row. */
+export const paymentRowDiscountSnapshot = (discount: any) => {
+  if (!discount || typeof discount !== 'object') return undefined;
+  const keys = ['loyaltyTier', 'loyaltyPercentage', 'loyaltyAmount', 'repeatBuyerPercentage', 'repeatBuyerAmount',
+    'pointsRedeemed', 'pointsDiscountAmount', 'referralDiscountAmount', 'codeDiscountAmount', 'codeLabel',
+    'totalDiscount', 'originalAmount'];
+  return Object.fromEntries(keys.filter((key) => discount[key] != null).map((key) => [key, discount[key]]));
+};
 
 const filterPaymentOverrides = (overrides: Record<string, any>) =>
   Object.entries(overrides).reduce((acc, [key, value]) => {
@@ -244,6 +261,21 @@ export const buildPaymentUpsertBase = (booking: any, overrides: Record<string, a
  * existing row is never changed, so a late signal can repair a missing row
  * without rolling back a newer status.
  */
+/**
+ * Points the unsettled row of the booking's current checkout at the intent
+ * the booking now holds. An adoption of a paid replaced checkout that stopped
+ * after the booking write left the row on the cancelled intent, and
+ * upsertPaymentRow sets the intent only on insert. Settled rows are never
+ * taken over.
+ */
+export const adoptUnsettledPaymentRow = async (booking: any, intentId: string) => {
+  if (!intentId || booking?.payment?.stripePaymentIntentId !== intentId) return;
+  await Payment.updateOne(
+    { ...paymentRowFilter(booking), stripePaymentIntentId: { $nin: [intentId, null] }, status: { $in: UNSETTLED_PAYMENT_STATUSES } },
+    { $set: { stripePaymentIntentId: intentId } },
+  );
+};
+
 export const upsertPaymentRow = async (
   booking: any,
   set: Record<string, any>,
@@ -408,6 +440,42 @@ const markReservationBoundSafely = async (reservationKey: string | undefined) =>
   }
 };
 
+/**
+ * 19E round 5: whether an open checkout intent was in fact already paid on
+ * Stripe. A paid one is applied now (exactly as its webhook would); the
+ * caller must then never show the payment form again or replace the intent.
+ */
+export const settleIfAlreadyPaid = async (intentId: string | undefined): Promise<'paid' | 'processing' | 'unknown' | null> => {
+  if (!intentId) return null;
+  // A lookup failure is not "unpaid": the caller must not replace (or cancel)
+  // an intent whose paid state it could not read. A deleted intent is unpaid.
+  let existing: any;
+  try {
+    existing = await stripe.paymentIntents.retrieve(intentId);
+  } catch (error: any) {
+    if (error?.code === 'resource_missing' || error?.statusCode === 404) return null;
+    console.error(`Could not read the state of payment intent ${intentId}:`, error?.message || error);
+    return 'unknown';
+  }
+  if (existing?.status === 'succeeded') {
+    const { settleSucceededPaymentIntent } = await import('./webhooks');
+    await settleSucceededPaymentIntent(existing);
+    return 'paid';
+  }
+  if (existing && ['processing', 'requires_capture'].includes(existing.status)) return 'processing';
+  return null;
+};
+
+const ALREADY_PAID_ERRORS = {
+  paid: { code: 'PAYMENT_ALREADY_RECEIVED', message: 'This payment was already received. Refresh the booking.' },
+  processing: { code: 'PAYMENT_PROCESSING', message: 'Your previous payment is still being processed. Try again in a moment.' },
+  unknown: { code: 'PAYMENT_STATE_UNKNOWN', message: "We couldn't check your previous payment. Try again in a moment." },
+} as const;
+
+/** The checkout error for a settleIfAlreadyPaid result, or null when the intent is unpaid. */
+const alreadyPaidError = (state: Awaited<ReturnType<typeof settleIfAlreadyPaid>>) =>
+  (state ? { success: false as const, error: { ...ALREADY_PAID_ERRORS[state] } } : null);
+
 export const createPaymentIntent = async (
   bookingId: string,
   userId: string,
@@ -570,6 +638,23 @@ export const createPaymentIntent = async (
       milestonePlanEntry = planEntry;
     }
 
+    // CodeRabbit round 5: a succeeded charge for this milestone that is not
+    // applied yet (an open reconciliation item) means the milestone is paid.
+    // A new checkout next to it could charge the customer twice.
+    if (milestoneIndex !== null && !isCheckout) {
+      const items: any[] = await StripeEvent.find({
+        'reconciliation.required': true, 'reconciliation.resolvedAt': null, 'reconciliation.bookingId': booking._id,
+      }).select('reconciliation.paymentIntentId').lean();
+      for (const item of items) {
+        const intentId = item.reconciliation?.paymentIntentId;
+        const orphan: any = intentId ? await stripe.paymentIntents.retrieve(intentId).catch(() => null) : null;
+        if (orphan?.status === 'succeeded' && orphan.metadata?.bookingId === String(booking._id)
+          && String(orphan.metadata?.milestoneIndex) === String(milestoneIndex)) {
+          return alreadyPaidError('paid')!;
+        }
+      }
+    }
+
     if (booking.payment?.stripePaymentIntentId && booking.payment?.stripeClientSecret) {
       if (['authorized', 'completed'].includes(booking.payment.status) && !hasUnpaidMilestones) {
         return {
@@ -579,6 +664,15 @@ export const createPaymentIntent = async (
             message: 'Payment has already been processed for this booking'
           }
         };
+      }
+      // 19E round 5: the customer may already have paid this intent while its
+      // success is not applied yet (confirm call failed, webhook late).
+      // Reusing it showed the payment form again; replacing it orphaned the
+      // charge (the webhook ignores a superseded intent) and let the customer
+      // pay the milestone twice.
+      if (booking.payment.status === 'pending' && !isCheckout) {
+        const paidError = alreadyPaidError(await settleIfAlreadyPaid(booking.payment.stripePaymentIntentId));
+        if (paidError) return paidError;
       }
       const isMatchingPendingMilestoneIntent =
         typeof requestedMilestoneIndex === 'number'
@@ -615,6 +709,10 @@ export const createPaymentIntent = async (
           if (cancelErr?.code !== 'payment_intent_unexpected_state' && cancelErr?.code !== 'resource_missing') {
             console.warn(`Failed to cancel superseded PaymentIntent: ${cancelErr?.message || cancelErr}`);
           }
+          // The intent may have succeeded since it was checked: a replacement
+          // would let the customer pay the same milestone twice.
+          const afterCancel = alreadyPaidError(!isCheckout ? await settleIfAlreadyPaid(booking.payment.stripePaymentIntentId) : null);
+          if (afterCancel) return afterCancel;
         }
       }
     }
@@ -818,14 +916,19 @@ export const createPaymentIntent = async (
       currency: currency.toLowerCase(),
       payment_method_types: ['card'],
       capture_method: 'automatic',
-      metadata: buildPaymentMetadata(
-        booking._id.toString(),
-        booking.bookingNumber || '',
-        customer._id.toString(),
-        professional._id.toString(),
-        professional.stripe.accountId,
-        STRIPE_CONFIG.environment as 'production' | 'test'
-      ),
+      metadata: {
+        ...buildPaymentMetadata(
+          booking._id.toString(),
+          booking.bookingNumber || '',
+          customer._id.toString(),
+          professional._id.toString(),
+          professional.stripe.accountId,
+          STRIPE_CONFIG.environment as 'production' | 'test'
+        ),
+        // The milestone this charge pays: reconciliation only records a
+        // succeeded intent on the milestone it was created for.
+        ...(milestoneIndex !== null ? { milestoneIndex: String(milestoneIndex) } : {}),
+      },
       description: isCheckout
         ? `Fixtract checkout - ${projectInfo?.title || 'Service'}`
         : `Fixtract Booking #${booking.bookingNumber} - ${projectInfo?.title || 'Service'}`,
@@ -913,6 +1016,10 @@ export const createPaymentIntent = async (
       totalWithVat: totalAmount,
       reverseCharge: vatCalculation.reverseCharge,
       vatBreakdown: (vatCalculation as any).vatBreakdown,
+      // F1 round 5: the row keeps this charge's discount, so a later
+      // reconcile records the true breakdown after the next checkout has
+      // replaced `booking.payment`. Reservation tokens and keys stay on the booking.
+      discount: paymentRowDiscountSnapshot(paymentRecord.discount),
       platformCommission,
       professionalPayout,
       stripePaymentIntentId: paymentIntent.id,
@@ -1164,6 +1271,26 @@ export const confirmPayment = async (req: Request, res: Response) => {
     // Verify the payment intent ID matches the booking
     if (booking.payment?.stripePaymentIntentId && booking.payment.stripePaymentIntentId !== paymentIntentId) {
       console.warn(`[PAYMENT CONFIRM] PaymentIntent mismatch: expected ${booking.payment.stripePaymentIntentId}, got ${paymentIntentId}`);
+      // 19E round 5: the customer paid a checkout that was replaced in the
+      // meantime. The money is taken: record it (or raise the operator item)
+      // and report success, instead of an error that showed the form again.
+      const paidIntent: any = await Promise.resolve()
+        .then(() => stripe.paymentIntents.retrieve(paymentIntentId))
+        .catch(() => null);
+      if (paidIntent?.status === 'succeeded' && paidIntent.metadata?.bookingId === String(booking._id)) {
+        try {
+          const { settleSucceededPaymentIntent } = await import('./webhooks');
+          await settleSucceededPaymentIntent(paidIntent);
+          const { reconcileMilestonePayments } = await import('../../utils/milestonePaymentReconcile');
+          await reconcileMilestonePayments(String(booking._id));
+        } catch (reconcileError: any) {
+          console.error(`[PAYMENT CONFIRM] Reconciliation of replaced intent ${paymentIntentId} failed:`, reconcileError?.message || reconcileError);
+        }
+        return res.json({
+          success: true,
+          data: { status: 'authorized', bookingId: booking._id, message: 'Payment received', reconciled: true },
+        });
+      }
       return res.status(400).json({
         success: false,
         error: { code: 'PAYMENT_INTENT_MISMATCH', message: 'Payment intent does not match this booking' }
@@ -1265,19 +1392,30 @@ export const confirmPayment = async (req: Request, res: Response) => {
         authorizedAt: booking.payment!.authorizedAt || new Date(),
         capturedAt: booking.payment!.capturedAt || new Date(),
       };
-      // Never take over a row that belongs to another intent.
-      await Payment.updateOne(
-        {
-          ...paymentRowFilter(booking),
-          status: unsettledPayment,
-          stripePaymentIntentId: { $in: [paymentIntent.id, null] },
-        },
-        { $set: Object.fromEntries(Object.entries(authorizedRow).filter(([, value]) => value !== undefined)) },
-      );
-      await upsertPaymentRow(booking, {}, authorizedRow);
+      // 19E round 5: the per-payment ledger is the durable record of this
+      // charge; write it first. A Payment row failure used to abort the
+      // request with a 500 AFTER the milestone was marked paid: the customer
+      // saw the payment form again and the milestone stayed "Paid" without a
+      // recorded charge (no payout, no invoices). The row is repaired by the
+      // webhook and by the payment reconciliation, so it never fails a
+      // payment that succeeded.
+      await recordDiscountSnapshotSafely(booking, paymentIntent.id);
+      try {
+        // Never take over a row that belongs to another intent.
+        await Payment.updateOne(
+          {
+            ...paymentRowFilter(booking),
+            status: unsettledPayment,
+            stripePaymentIntentId: { $in: [paymentIntent.id, null] },
+          },
+          { $set: Object.fromEntries(Object.entries(authorizedRow).filter(([, value]) => value !== undefined)) },
+        );
+        await upsertPaymentRow(booking, {}, authorizedRow);
+      } catch (rowError: any) {
+        console.error(`[PAYMENT CONFIRM] Payment row write failed for booking ${booking._id}; left to reconciliation:`, rowError?.message || rowError);
+      }
 
       console.log(`✅ Payment authorized for booking ${booking._id}`);
-      await recordDiscountSnapshotSafely(booking, paymentIntent.id);
 
       // Notify both sides exactly once after payment (idempotent with webhook
       // via per-booking deliveryKey — never on checkout-page forward).
@@ -1438,10 +1576,11 @@ const transferEarlierMilestonePayout = async (
       : charge?.balance_transaction;
     currency = String(balance?.currency || charge?.currency || booking.payment?.currency || 'EUR').toLowerCase();
     const settled = Number(balance?.amount);
+    // QA1 F1: rounded down, so a converted payout never goes a cent over.
     amount = Number.isFinite(settled) && settled > 0
-      ? Math.round(settled * (gross / entry.total))
+      ? floorMinorAmount(settled * (gross / entry.total))
       : convertToStripeAmount(gross, currency);
-    if (!(amount > 0) || (Number.isFinite(settled) && settled > 0 && amount > settled)) {
+    if (!(amount > 0)) {
       throw new Error(`Milestone ${entry.index} payout does not reconcile to its settled charge`);
     }
     booking.set(`milestonePayments.${entry.index}.payoutPendingAmount`, amount);
@@ -1449,15 +1588,26 @@ const transferEarlierMilestonePayout = async (
     booking.set(`milestonePayments.${entry.index}.payoutPendingGross`, gross);
     booking.set(`milestonePayments.${entry.index}.payoutPendingVat`, vat);
     booking.set(`milestonePayments.${entry.index}.payoutPendingDestination`, destination);
+    if (Number.isFinite(settled) && settled > 0) {
+      // QA1 F1: what is left of the charge after its refunds, not its
+      // original amount (a refunded charge cannot fund the full transfer).
+      booking.set(`milestonePayments.${entry.index}.payoutPendingSettled`, await chargeTransferCapacity(charge, settled));
+    }
     await booking.save();
   }
+  // 13B round 5: a payout above its charge (platform-funded discounts plus
+  // the supplier VAT) is funded from the platform balance; a transfer tied to
+  // the charge cannot exceed it.
+  const chargeSettled = Number(milestone.payoutPendingSettled);
+  const fromCharge = !(Number.isFinite(chargeSettled) && chargeSettled >= 0
+    && milestone.payoutPendingSettled != null && amount > chargeSettled);
   let transfer: Stripe.Transfer;
   try {
     transfer = await stripe.transfers.create({
       amount,
       currency,
       destination,
-      source_transaction: chargeId,
+      ...(fromCharge ? { source_transaction: chargeId } : {}),
       metadata: {
         ...buildTransferMetadata(
           booking._id.toString(),
@@ -1482,6 +1632,7 @@ const transferEarlierMilestonePayout = async (
       booking.set(`milestonePayments.${entry.index}.payoutPendingGross`, undefined);
       booking.set(`milestonePayments.${entry.index}.payoutPendingVat`, undefined);
       booking.set(`milestonePayments.${entry.index}.payoutPendingDestination`, undefined);
+      booking.set(`milestonePayments.${entry.index}.payoutPendingSettled`, undefined);
       booking.set(`milestonePayments.${entry.index}.payoutAttempt`, attempt + 1);
       await booking.save().catch((saveError: any) => {
         console.error(`[PAYOUT] Could not clear the rejected milestone ${entry.index} payout attempt for booking ${booking._id}:`, saveError?.message || saveError);
@@ -1502,6 +1653,7 @@ const transferEarlierMilestonePayout = async (
   booking.set(`milestonePayments.${entry.index}.payoutPendingGross`, undefined);
   booking.set(`milestonePayments.${entry.index}.payoutPendingVat`, undefined);
   booking.set(`milestonePayments.${entry.index}.payoutPendingDestination`, undefined);
+  booking.set(`milestonePayments.${entry.index}.payoutPendingSettled`, undefined);
   await booking.save();
   await recordMilestonePayoutOnPaymentRow(booking, entry.index, chargeId);
   return gross;
@@ -1580,9 +1732,68 @@ const supplierVatForPayout = async (bookingId: any): Promise<SupplierPayoutVatRa
 };
 
 /**
+ * What a partial refund takes off the professional's share of booking.payment:
+ * the net of the customer refund (see normalizeInvoiceBasis), the same amount
+ * the self-bill deducts, so the transfer matches the SUP invoice total.
+ */
+export const partialRefundSupplierDeduction = async (booking: any): Promise<number> => {
+  const refunded = Number(booking.payment?.refundAmount) || 0;
+  if (!(refunded > 0)) return 0;
+  const rows: any[] = await Payment.find(paymentRowFilter(booking)).lean();
+  const net = Number(booking.payment?.netAmount) || 0;
+  const vat = Number(booking.payment?.vatAmount) || 0;
+  const facts = rows.flatMap((row) => (row.refunds || []))
+    .filter((refund: any) => refund?.kind !== 'extra_cost' && !['failed', 'canceled'].includes(refund?.status));
+  const netOf = (gross: number) => (net + vat > 0 ? gross * net / (net + vat) : gross);
+  // Each recorded fact keeps its own net/VAT split; the part of the booking
+  // aggregate no fact accounts for (legacy refunds recorded only on the
+  // booking) is prorated like the aggregate itself, as executeRefund does.
+  const factsGross = facts.reduce((sum: number, refund: any) => sum + (Number(refund.amount) || 0), 0);
+  const residual = Math.max(0, roundPayoutMoney(refunded - factsGross));
+  const refundNet = facts.reduce((sum: number, refund: any) => sum + (refund.netAmount != null
+    ? Number(refund.netAmount)
+    : netOf(Number(refund.amount) || 0)), 0) + netOf(residual);
+  const payout = Number(booking.payment?.professionalPayout) || 0;
+  return roundPayoutMoney(Math.min(Math.max(0, refundNet), payout));
+};
+
+/**
  * Capture payment and transfer to professional on booking completion
  */
-export const captureAndTransferPayment = async (bookingId: string): Promise<{ success: boolean; error?: any }> => {
+/**
+ * What a successful payout call did: a transfer was made now, the payout was
+ * already recorded, or nothing was left to transfer (a refund took the
+ * professional's whole share), which is recorded as settled without a transfer.
+ */
+export type PayoutOutcome = 'transferred' | 'already_transferred' | 'no_transfer_due';
+
+const ambiguousTransferAttempt = (payment: any) => {
+  const amount = Number(payment?.transferPendingAmount);
+  if (!payment?.transferIdempotencyKey || !(Number.isFinite(amount) && amount > 0)
+    || !payment.transferPendingCurrency || !payment.transferPendingDestination || !payment.transferPendingSource) {
+    return null;
+  }
+  return {
+    amount,
+    currency: String(payment.transferPendingCurrency).toLowerCase(),
+    destination: String(payment.transferPendingDestination),
+    sourceTransaction: payment.transferPendingSource === 'platform-balance' ? undefined : String(payment.transferPendingSource),
+    idempotencyKey: String(payment.transferIdempotencyKey),
+    gross: Number(payment.transferPendingGross),
+    vat: Number(payment.transferPendingVat),
+  };
+};
+
+const clearAmbiguousTransferAttempt = (payment: any) => {
+  payment.transferPendingAmount = undefined;
+  payment.transferPendingCurrency = undefined;
+  payment.transferPendingDestination = undefined;
+  payment.transferPendingSource = undefined;
+  payment.transferPendingGross = undefined;
+  payment.transferPendingVat = undefined;
+};
+
+export const captureAndTransferPayment = async (bookingId: string): Promise<{ success: boolean; error?: any; outcome?: PayoutOutcome }> => {
   try {
     const booking = await Booking.findById(bookingId).populate('professional');
     if (!booking) {
@@ -1617,16 +1828,74 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
           return { success: false, error: { code: 'PROFESSIONAL_STRIPE_ACCOUNT_MISSING', message: 'Professional Stripe account missing or deauthorized' } };
         }
         const repaid = await payEarlierMilestonePayouts(booking, reversed, await supplierVatForPayout(booking._id), destination);
-        return repaid.ok ? { success: true } : { success: false, error: repaid.error };
+        return repaid.ok ? { success: true, outcome: 'transferred' } : { success: false, error: repaid.error };
       }
     }
 
-    if (booking.payment.status !== 'authorized' && !isTransferRetry) {
+    // A payout recorded as settled without a transfer (nothing left after a
+    // refund) whose Payment-row write failed: repair the row from the booking
+    // instead of refusing the retry.
+    if (transferStatus === 'succeeded' && !booking.payment.stripeTransferId
+      && Number(booking.payment.transferAmount) === 0
+      && ['partially_refunded', 'completed'].includes(String(booking.payment.status))) {
+      await Payment.findOneAndUpdate(
+        paymentRowFilter(booking),
+        buildPaymentUpsertBase(booking, {
+          status: booking.payment.status,
+          transferStatus: 'succeeded',
+          transferAmount: 0,
+          transferFailureReason: undefined,
+          transferredAt: booking.payment.transferredAt,
+          professionalPayout: booking.payment.professionalPayout,
+          professionalPayoutAfterRefund: 0,
+        }, booking.professional as any),
+        { upsert: true }
+      );
+      // An earlier milestone payout reversed after this zero settlement is
+      // still owed: pay it instead of reporting nothing due on every retry.
+      const unpaidEarlier = (await paidMilestonePayouts(booking)).filter((entry) => !entry.isCurrent && !entry.transferred);
+      if (unpaidEarlier.length > 0) {
+        const destination = (booking.professional as any)?.stripe?.accountId;
+        if (!destination) {
+          return { success: false, error: { code: 'PROFESSIONAL_STRIPE_ACCOUNT_MISSING', message: 'Professional Stripe account missing or deauthorized' } };
+        }
+        const repaid = await payEarlierMilestonePayouts(booking, unpaidEarlier, await supplierVatForPayout(booking._id), destination);
+        return repaid.ok ? { success: true, outcome: 'transferred' } : { success: false, error: repaid.error };
+      }
+      return { success: true, outcome: 'no_transfer_due' };
+    }
+
+    // A milestone booking that ended (refund request without cash to return)
+    // while its current checkout was still unpaid: that checkout is never
+    // paid out, but the milestones paid before it are owed to the
+    // professional, each from its own charge.
+    if (booking.payment.status === 'pending' && ['cancelled', 'refunded'].includes(String(booking.status))
+      && Array.isArray(booking.milestonePayments) && booking.milestonePayments.length > 0) {
+      const owed = (await paidMilestonePayouts(booking)).filter((entry) => !entry.isCurrent);
+      if (!owed.some((entry) => !entry.transferred)) {
+        // Recorded transfers only need their Payment rows.
+        for (const entry of owed) await recordMilestonePayoutOnPaymentRow(booking, entry.index);
+        return { success: true, outcome: owed.length ? 'already_transferred' : 'no_transfer_due' };
+      }
+      const destination = (booking.professional as any)?.stripe?.accountId;
+      if (!destination) {
+        return { success: false, error: { code: 'PROFESSIONAL_STRIPE_ACCOUNT_MISSING', message: 'Professional Stripe account missing or deauthorized' } };
+      }
+      const paid = await payEarlierMilestonePayouts(booking, owed, await supplierVatForPayout(booking._id), destination);
+      return paid.ok ? { success: true, outcome: 'transferred' } : { success: false, error: paid.error };
+    }
+
+    // Point 5 round 5: after a partial refund the professional is still owed
+    // the rest of their share. Such a payment was never transferred.
+    const partiallyRefundedPayout = booking.payment.status === 'partially_refunded'
+      && !booking.payment.stripeTransferId
+      && transferStatus !== 'succeeded';
+    if (booking.payment.status !== 'authorized' && !isTransferRetry && !partiallyRefundedPayout) {
       return { success: false, error: { code: 'INVALID_STATUS', message: 'Payment not authorized' } };
     }
 
     if (booking.payment.stripeTransferId && transferStatus === 'succeeded') {
-      return { success: true };
+      return { success: true, outcome: 'already_transferred' };
     }
 
     const professional = booking.professional as any;
@@ -1667,8 +1936,18 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
 
     // Step 2: Transfer to professional (money goes from Fixtract -> Professional)
     let payoutMajorAmount: number;
+    // A partial refund can take the professional's whole share of this
+    // checkout (QA1 F3: a paid, not completed milestone refunded in full).
+    let currentShareRefunded = false;
     try {
       payoutMajorAmount = requireProfessionalPayout(booking.payment);
+      // A partial refund comes out of the professional's share (Fixtract
+      // keeps its commission): 375 - 250 = 125, the self-bill total.
+      if (booking.payment.status === 'partially_refunded' || Number(booking.payment.refundAmount) > 0) {
+        const refundDeduction = await partialRefundSupplierDeduction(booking);
+        payoutMajorAmount = roundPayoutMoney(Math.max(0, payoutMajorAmount - refundDeduction));
+        currentShareRefunded = !(payoutMajorAmount > 0);
+      }
     } catch (payoutError: any) {
       return {
         success: false,
@@ -1679,7 +1958,64 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
       };
     }
     const bookingCurrency = (booking.payment.currency || 'EUR').toLowerCase();
+    // Status a settled payout leaves on the payment: a partial refund stays
+    // visible (also when an older failed attempt had set it to "completed").
+    const settledStatus = booking.payment.status === 'partially_refunded'
+      || leavesBillableRemainder(booking.payment.totalWithVat ?? booking.payment.amount, booking.payment.refundAmount)
+      ? 'partially_refunded' as const
+      : 'completed' as const;
+    const recordFullyRefundedShare = async (earlierGross: number) => {
+      const payment = booking.payment!;
+      // Nothing of this checkout is left for the professional: record that
+      // (no transfer) so the daily retry stops, and the earlier milestones
+      // paid out above stay recorded on their own rows.
+      payment.status = settledStatus;
+      payment.transferStatus = 'succeeded';
+      payment.transferAmount = 0;
+      payment.professionalPayoutVat = 0;
+      payment.payoutTransferredGross = roundPayoutMoney(earlierGross);
+      payment.transferFailureReason = undefined;
+      payment.transferredAt = new Date();
+      // The Payment row first: the booking's "succeeded" marker stops every
+      // retry, so it is written only once the row agrees (a failed row write
+      // leaves the booking retryable; the retry rewrites both).
+      await Payment.findOneAndUpdate(
+        paymentRowFilter(booking),
+        buildPaymentUpsertBase(booking, {
+          status: settledStatus,
+          transferStatus: 'succeeded',
+          transferAmount: 0,
+          transferFailureReason: undefined,
+          transferredAt: payment.transferredAt,
+          professionalPayout: payment.professionalPayout,
+          professionalPayoutAfterRefund: 0,
+        }, professional),
+        { upsert: true }
+      );
+      await booking.save();
+      return { success: true, outcome: 'no_transfer_due' as const };
+    };
     const destinationAccountId = professional?.stripe?.accountId;
+    // An earlier attempt whose outcome is unknown is resent as it was (same
+    // amount, currency, destination, source and key) until it is resolved:
+    // recomputing it after a refund or a funding change would send another
+    // request under another key, and both transfers could succeed.
+    const pendingAttempt = getTransferStatus({
+      transferStatus: booking.payment.transferStatus,
+      stripeTransferId: booking.payment.stripeTransferId,
+      metadata: (booking.payment as any).metadata,
+    }) === 'failed' ? ambiguousTransferAttempt(booking.payment) : null;
+    if (currentShareRefunded && !pendingAttempt) {
+      const earlier = (await paidMilestonePayouts(booking)).filter((entry) => !entry.isCurrent);
+      if (!earlier.some((entry) => !entry.transferred)) {
+        // Earlier milestones already paid out keep their gross in the
+        // booking total (and get their Payment row if its write failed).
+        if (!earlier.length) return recordFullyRefundedShare(0);
+        const recorded = await payEarlierMilestonePayouts(booking, earlier, await supplierVatForPayout(booking._id), destinationAccountId || '');
+        if (!recorded.ok) return { success: false, error: recorded.error };
+        return recordFullyRefundedShare(recorded.earlierGross);
+      }
+    }
     if (!destinationAccountId) {
       return {
         success: false,
@@ -1708,22 +2044,31 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
     const earlierPayouts = await payEarlierMilestonePayouts(booking, earlierMilestones, supplierVat, destinationAccountId);
     if (!earlierPayouts.ok) return { success: false, error: earlierPayouts.error };
     const earlierGross = earlierPayouts.earlierGross;
+    if (currentShareRefunded && !pendingAttempt) return recordFullyRefundedShare(earlierGross);
     const selfBillNet = roundPayoutMoney(
       earlierMilestones.reduce((sum, entry) => sum + entry.net, 0) + payoutMajorAmount + extraNet,
     );
     const selfBillGross = roundPayoutMoney(selfBillNet + supplierVatOn(selfBillNet, supplierVat));
-    const payoutVat = supplierVat.reverseCharge
+    let payoutVat = supplierVat.reverseCharge
       ? 0
       : Math.max(0, roundPayoutMoney(selfBillGross - earlierGross - extraNet - extraVat - payoutMajorAmount));
-    const payoutGrossAmount = roundPayoutMoney(payoutMajorAmount + payoutVat);
+    let payoutGrossAmount = roundPayoutMoney(payoutMajorAmount + payoutVat);
 
     let transferCurrency = bookingCurrency;
     let transferAmount = convertToStripeAmount(payoutGrossAmount, transferCurrency);
-    let sourceTransaction = latestChargeId;
+    let sourceTransaction: string | undefined = latestChargeId;
+    let transferDestination: string = destinationAccountId;
 
     // If Stripe settled the charge in another currency (e.g., USD), source_transaction transfers
     // must use that settlement currency. We compute payout proportionally in minor units.
-    if (latestChargeId) {
+    if (pendingAttempt) {
+      transferAmount = pendingAttempt.amount;
+      transferCurrency = pendingAttempt.currency;
+      sourceTransaction = pendingAttempt.sourceTransaction;
+      transferDestination = pendingAttempt.destination;
+      if (Number.isFinite(pendingAttempt.gross) && pendingAttempt.gross > 0) payoutGrossAmount = pendingAttempt.gross;
+      if (Number.isFinite(pendingAttempt.vat) && pendingAttempt.vat >= 0) payoutVat = pendingAttempt.vat;
+    } else if (latestChargeId) {
       sourceTransaction = latestChargeId;
       try {
         const charge = await stripe.charges.retrieve(latestChargeId, {
@@ -1749,9 +2094,22 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
           throw new Error('Reconciled booking total is missing or invalid');
         }
         const payoutRatio = payoutGrossAmount / bookingTotal;
-        transferAmount = Math.round(balanceTransaction.amount * payoutRatio);
-        if (transferAmount <= 0 || transferAmount > balanceTransaction.amount) {
+        // QA1 F1: rounded down; rounding to the nearest cent could ask one
+        // cent more than the settled charge holds (BK-2026-000085).
+        transferAmount = floorMinorAmount(balanceTransaction.amount * payoutRatio);
+        if (transferAmount <= 0) {
           throw new Error('Professional payout does not reconcile to a valid settled Stripe amount');
+        }
+        // 13B round 5: platform-funded discounts (points, referral, codes)
+        // and the supplier VAT can make the payout larger than what the
+        // customer paid. A transfer tied to the charge cannot exceed it, so
+        // it is funded from the platform balance instead.
+        // QA1 F1: compared with what is LEFT of the charge after its refunds
+        // (a partial refund lowers it); the original amount let Stripe
+        // reject every remainder payout above the refunded charge's rest.
+        const chargeLeft = await chargeTransferCapacity(charge, balanceTransaction.amount);
+        if (transferAmount > chargeLeft) {
+          sourceTransaction = undefined;
         }
       } catch (chargeInspectError: any) {
         return {
@@ -1774,27 +2132,45 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
       };
     }
 
-    const transferIdempotencyKey = buildTransferIdempotencyKey({
+    const transferIdempotencyKey = pendingAttempt ? pendingAttempt.idempotencyKey : buildTransferIdempotencyKey({
       bookingId: booking._id.toString(),
       amountMinor: transferAmount,
       currency: transferCurrency,
-      destination: destinationAccountId,
-      sourceTransaction,
+      destination: transferDestination,
+      sourceTransaction: sourceTransaction || 'platform-balance',
       attempt: booking.payment.transferAttempt || 0,
     });
     const transferAttemptedAt = booking.payment.transferAttemptedAt || new Date();
     booking.payment.transferAttemptedAt = transferAttemptedAt;
     booking.payment.transferIdempotencyKey = transferIdempotencyKey;
     booking.payment.stripeChargeId = latestChargeId;
-    await booking.save();
+    // CodeRabbit round 5: the saved key marks this transfer as in flight, which
+    // stops new refunds. It is saved only while no refund holds the lease, so
+    // a refund and this transfer never compute from the same old share.
+    // The amount above was computed from this refund total: a refund that
+    // finished meanwhile (lease already released) must not be paid out over.
+    const refundTotalRead = booking.payment.refundAmount;
+    (booking as any).$where = {
+      ...noLiveRefundLease(),
+      'payment.refundAmount': refundTotalRead == null ? { $in: [null] } : refundTotalRead,
+    };
+    try {
+      await booking.save();
+    } catch (leaseError: any) {
+      if (!['DocumentNotFoundError', 'VersionError'].includes(leaseError?.name)) throw leaseError;
+      return {
+        success: false,
+        error: { code: 'REFUND_IN_PROGRESS', message: 'A refund of this booking is being processed. Retry the payout once it is done.' },
+      };
+    }
 
     let transfer;
     try {
       transfer = await stripe.transfers.create({
         amount: transferAmount,
         currency: transferCurrency,
-        destination: destinationAccountId,
-        source_transaction: sourceTransaction,
+        destination: transferDestination,
+        ...(sourceTransaction ? { source_transaction: sourceTransaction } : {}),
         metadata: {
           ...buildTransferMetadata(
             booking._id.toString(),
@@ -1821,21 +2197,34 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
       const failedTransferAttempt = ambiguousTransferFailure
         ? (booking.payment.transferAttempt || 0)
         : (booking.payment.transferAttempt || 0) + 1;
-      booking.payment.status = 'completed'; // Money is captured; transfer remains recoverable.
+      // Money is captured; transfer remains recoverable. QA1 F2: a partial
+      // refund stays "partially refunded" (the daily retry selects it).
+      booking.payment.status = settledStatus;
       booking.payment.transferStatus = 'failed';
       booking.payment.transferAttempt = failedTransferAttempt;
       if (!ambiguousTransferFailure) {
         booking.payment.transferIdempotencyKey = undefined;
+        clearAmbiguousTransferAttempt(booking.payment);
+      } else {
+        // Keep the exact request for the retry (see pendingAttempt above).
+        booking.payment.transferPendingAmount = transferAmount;
+        booking.payment.transferPendingCurrency = transferCurrency;
+        booking.payment.transferPendingDestination = transferDestination;
+        booking.payment.transferPendingSource = sourceTransaction || 'platform-balance';
+        booking.payment.transferPendingGross = payoutGrossAmount;
+        booking.payment.transferPendingVat = payoutVat;
       }
       booking.payment.transferFailureReason = 'Professional transfer failed. Review the payment in the payment provider and retry the transfer.';
       booking.payment.transferAttemptedAt = new Date();
-      booking.payment.refundNotes = 'Transfer failed after capture. Funds are held in the platform account.';
+      if (settledStatus === 'completed') {
+        booking.payment.refundNotes = 'Transfer failed after capture. Funds are held in the platform account.';
+      }
       await booking.save();
 
       await Payment.findOneAndUpdate(
         paymentRowFilter(booking),
         buildPaymentUpsertBase(booking, {
-          status: 'completed',
+          status: settledStatus,
           transferStatus: 'failed',
           transferAttempt: failedTransferAttempt,
           transferIdempotencyKey: ambiguousTransferFailure
@@ -1866,8 +2255,9 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
 
     console.log(`Transfer created for booking ${booking._id}: ${transfer.id}`);
 
-    // Update booking with full completion
-    booking.payment.status = 'completed';
+    // Update booking with full completion (a partially refunded payment keeps
+    // its refund status: the refund stays visible on the payment record).
+    booking.payment.status = settledStatus;
     booking.payment.stripeTransferId = transfer.id;
     booking.payment.stripeDestinationPayment = transfer.destination_payment as string;
     booking.payment.transferCurrency = transferCurrency.toUpperCase();
@@ -1882,28 +2272,34 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
     booking.payment.transferFailureReason = undefined;
     booking.payment.transferAttemptedAt = new Date();
     booking.payment.transferredAt = new Date();
+    clearAmbiguousTransferAttempt(booking.payment);
     await booking.save();
 
     await Payment.findOneAndUpdate(
       paymentRowFilter(booking),
       buildPaymentUpsertBase(booking, {
-        status: 'completed',
+        status: settledStatus,
         stripePaymentIntentId: booking.payment.stripePaymentIntentId,
         stripeChargeId: booking.payment.stripeChargeId,
         stripeTransferId: transfer.id,
         stripeDestinationPayment: transfer.destination_payment as string,
         transferStatus: 'succeeded',
+        transferAmount,
+        transferCurrency: transferCurrency.toUpperCase(),
         transferIdempotencyKey,
         transferFailureReason: undefined,
         transferAttemptedAt: booking.payment.transferAttemptedAt,
         capturedAt: booking.payment.capturedAt,
         transferredAt: booking.payment.transferredAt,
         professionalPayout: booking.payment.professionalPayout,
+        // QA1 N4: the record showed the original payout next to a smaller
+        // transfer after a partial refund.
+        ...(settledStatus === 'partially_refunded' ? { professionalPayoutAfterRefund: payoutMajorAmount } : {}),
       }, professional),
       { upsert: true }
     );
 
-    return { success: true };
+    return { success: true, outcome: 'transferred' };
 
   } catch (error: any) {
     console.error('Error capturing and transferring payment:', error);
@@ -1982,9 +2378,51 @@ export interface RefundResult {
   refundSource: 'platform' | 'professional' | 'mixed';
 }
 
-export const executeRefund = async (
+type ExecuteRefundOptions = Parameters<typeof executeRefundLocked>[1] & {
+  /** A lease the caller already holds (see utils/refundLease); else one is taken here. */
+  leaseHolder?: string;
+};
+
+/**
+ * Refund under the booking's refund lease (CodeRabbit round 5). The lease is
+ * refused while a payout transfer of this charge has no confirmed outcome:
+ * the transfer would still carry the share from before this refund, and no
+ * reversal can run without its transfer id. The payout retry resolves it first.
+ */
+export const executeRefund = async (bookingId: string, opts: ExecuteRefundOptions): Promise<RefundResult> => {
+  const { leaseHolder, ...refundOpts } = opts;
+  if (typeof bookingId !== 'string' || !mongoose.Types.ObjectId.isValid(bookingId)) return executeRefundLocked(bookingId, refundOpts);
+  const holder = leaseHolder || `refund:${randomUUID()}`;
+  const lease = await acquireRefundLease(bookingId, holder);
+  if (lease === 'missing') return executeRefundLocked(bookingId, refundOpts);
+  if (lease === 'payout_in_flight') {
+    throw new RefundError('REFUND_RECONCILIATION_REQUIRED',
+      'A payout transfer of this payment has no confirmed outcome yet. Retry the payout before refunding.', 409);
+  }
+  if (lease === 'busy') {
+    throw new RefundError('REFUND_IN_PROGRESS', 'Another refund of this booking is being processed. Try again in a moment.', 409);
+  }
+  try {
+    return await executeRefundLocked(bookingId, refundOpts);
+  } finally {
+    if (!leaseHolder) await releaseRefundLease(bookingId, holder);
+  }
+};
+
+const executeRefundLocked = async (
   bookingId: string,
-  opts: { amount?: number; reason?: string; actorId?: string | mongoose.Types.ObjectId | null; operationKey?: string }
+  opts: {
+    amount?: number;
+    reason?: string;
+    actorId?: string | mongoose.Types.ObjectId | null;
+    operationKey?: string;
+    /**
+     * QA1 F3: the refund returns this whole checkout, but the booking keeps
+     * other paid (completed) milestones: it stays a partial refund of the
+     * booking, so those milestones are still invoiced and paid out.
+     */
+    keepPartial?: boolean;
+  }
 ): Promise<RefundResult> => {
   const { amount } = opts;
   const reason = clampRefundReason(opts.reason);
@@ -2013,7 +2451,6 @@ export const executeRefund = async (
   if (!booking.payment?.stripePaymentIntentId) {
     throw new RefundError('NO_PAYMENT', 'No payment to refund');
   }
-
   const wasStarted = isBookingStarted(booking);
 
   // Legacy bookings predate totalWithVat; fall back to the captured amount so
@@ -2240,7 +2677,7 @@ export const executeRefund = async (
     });
     clearUnresolvedAttempt();
 
-    const isPartial = !!normalizedAmount && normalizedAmount < remainingRefundable;
+    const isPartial = (!!normalizedAmount && normalizedAmount < remainingRefundable) || !!opts.keepPartial;
     const refundCreatedAt = typeof (refund as any).created === 'number'
       ? new Date((refund as any).created * 1000)
       : new Date();
@@ -2336,7 +2773,7 @@ export const executeRefund = async (
     }
 
     booking.payment.status =
-      normalizedAmount && normalizedAmount < remainingRefundable ? 'partially_refunded' : 'refunded';
+      (normalizedAmount && normalizedAmount < remainingRefundable) || opts.keepPartial ? 'partially_refunded' : 'refunded';
     const refundCreatedAt = typeof (refund as any).created === 'number'
       ? new Date((refund as any).created * 1000)
       : new Date();

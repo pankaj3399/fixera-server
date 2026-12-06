@@ -309,6 +309,8 @@ describeDb('FT3 #12 round 3b: points redeemed at checkout (disposable Mongo)', (
     // The customer goes back and pays without points: the old intent is
     // cancelled and its 100 points come back.
     stripeMocks.intentCancel.mockResolvedValue({ status: 'canceled' });
+    // Round 5: a replaced checkout is checked first; these were never paid.
+    stripeMocks.intentRetrieve.mockImplementation(async (id: string) => ({ id, status: 'requires_payment_method' }));
     const withoutPoints = await createPaymentIntent(bookingId, String(customerId), 0);
     expect(withoutPoints.success).toBe(true);
     expect(stripeMocks.intentCancel).toHaveBeenCalledWith(withPoints.paymentIntentId);

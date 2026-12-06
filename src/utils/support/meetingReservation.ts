@@ -1,6 +1,7 @@
 import { Types, type ClientSession } from "mongoose";
 import SupportTicket, { type ISupportTicket } from "../../models/supportTicket";
 import { getNextSequence } from "../counterSequence";
+import { supportTicketNumberPrefix } from "../../constants/support";
 import { UserFacingError } from "../appErrors";
 import { fenceAccountWritesInSession } from "./accountGuard";
 import {
@@ -497,7 +498,7 @@ export async function createSupportTicketRecord(
   const maxAttempts = options.ticketNumber ? 1 : 4;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const year = new Date().getUTCFullYear();
-    const ticketNumber = options.ticketNumber || await getNextSequence(`ticketNumber-${year}`, `SUP-${year}`);
+    const ticketNumber = options.ticketNumber || await getNextSequence(`ticketNumber-${year}`, supportTicketNumberPrefix(year));
     try {
       const created = await SupportTicket.create(
         [{
@@ -547,7 +548,7 @@ export async function createReservedSupportMeetingRecord(
     const year = new Date().getUTCFullYear();
     // Allocate outside the transaction so a duplicate number can retry the
     // whole transaction instead of reusing an already-aborted one.
-    const ticketNumber = await getNextSequence(`ticketNumber-${year}`, `SUP-${year}`);
+    const ticketNumber = await getNextSequence(`ticketNumber-${year}`, supportTicketNumberPrefix(year));
     try {
       return await withCalendarTransaction(async (session) => {
         await reserveCalendarKeys(

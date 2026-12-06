@@ -12,7 +12,7 @@ import Booking from '../../models/booking';
 import CheckoutSession from '../../models/checkoutSession';
 import { abandonCheckoutSession } from '../../utils/checkoutSession';
 import { promoteCheckoutSession } from './checkoutPromotion';
-import { upsertPaymentRow } from './payment';
+import { adoptUnsettledPaymentRow, UNSETTLED_PAYMENT_STATUSES, upsertPaymentRow } from './payment';
 import Payment from '../../models/payment';
 import { paymentRowFilter } from '../../utils/paymentRowFilter';
 import User from '../../models/user';
@@ -498,13 +498,34 @@ async function repairPaymentRow(bookingId: string, paymentIntent: Stripe.Payment
   ) {
     return;
   }
-  await upsertPaymentRow(booking, {}, {
+  await adoptUnsettledPaymentRow(booking, paymentIntent.id);
+  const settled = {
     status: booking.payment.status,
     stripePaymentIntentId: paymentIntent.id,
     stripeChargeId: booking.payment.stripeChargeId || (paymentIntent.latest_charge as string) || undefined,
     authorizedAt: booking.payment.authorizedAt,
     capturedAt: booking.payment.capturedAt,
-  });
+  };
+  await upsertPaymentRow(booking, {}, settled);
+  // CodeRabbit round 5: confirm can authorize the booking while the row still
+  // holds the replaced intent; the adoption above then leaves it pending.
+  // Settle it from the paid booking, only while it is still the unsettled row
+  // of this intent (a settled row is never overwritten).
+  await Payment.updateOne(
+    { ...paymentRowFilter(booking), stripePaymentIntentId: paymentIntent.id, status: { $in: UNSETTLED_PAYMENT_STATUSES } },
+    { $set: Object.fromEntries(Object.entries(settled).filter(([, value]) => value != null)) },
+  );
+}
+
+/**
+ * Apply a PaymentIntent that succeeded on Stripe exactly as its
+ * payment_intent.succeeded webhook would (19E round 5: used by the payment
+ * reconciliation when the confirm call and the webhook both missed it).
+ * Idempotent with the webhook and confirmPayment.
+ */
+export async function settleSucceededPaymentIntent(paymentIntent: Stripe.PaymentIntent): Promise<void> {
+  if (paymentIntent.status !== 'succeeded') return;
+  await handlePaymentIntentSucceeded(paymentIntent, `reconcile:${paymentIntent.id}`);
 }
 
 /**
@@ -578,7 +599,10 @@ async function handlePaymentIntentSucceeded(paymentIntent: Stripe.PaymentIntent,
 
     if (booking.payment.status === 'pending' || isMilestone) {
       const updateFields: Record<string, any> = {};
-      const filter: Record<string, any> = { _id: booking._id };
+      // Only while the booking still stores THIS intent as its current one: a
+      // replacement saved after the snapshot above must not be marked paid
+      // with this intent's charge.
+      const filter: Record<string, any> = { _id: booking._id, 'payment.stripePaymentIntentId': paymentIntent.id };
 
       if (booking.payment.status === 'pending') {
         updateFields['payment.status'] = 'authorized';
@@ -627,6 +651,23 @@ async function handlePaymentIntentSucceeded(paymentIntent: Stripe.PaymentIntent,
         const fresh = await Booking.findById(bookingId).select(
           'payment.status payment.stripePaymentIntentId payment.amount payment.totalWithVat payment.milestoneIndex',
         );
+        if (fresh?.payment?.stripePaymentIntentId && fresh.payment.stripePaymentIntentId !== paymentIntent.id) {
+          // Replaced after the snapshot: this intent is no longer the booking's
+          // payment. Never repair its row or grant its benefits from it; an
+          // operator item records the money (reconciliation adopts it).
+          const marked = await recordSupersededIntentReconciliation(
+            eventId,
+            'payment_intent.succeeded',
+            booking._id as mongoose.Types.ObjectId,
+            paymentIntent,
+            fresh.payment.stripePaymentIntentId,
+          );
+          console.error(
+            `[WEBHOOK] payment_intent.succeeded ${paymentIntent.id} was replaced by ${fresh.payment.stripePaymentIntentId} on booking ${bookingId}; not applied`
+              + (marked ? `, reconciliation item ${reconciliationItemEventId(paymentIntent.id)} recorded` : ''),
+          );
+          return;
+        }
         if (
           fresh?.payment &&
           fresh.payment.stripePaymentIntentId === paymentIntent.id &&
@@ -644,13 +685,19 @@ async function handlePaymentIntentSucceeded(paymentIntent: Stripe.PaymentIntent,
         // The writer that won (usually confirmPayment) never applies the
         // checkout benefits and may have stopped before the Payment row or
         // the ledger write; each step is idempotent.
+        // 19E round 5: the ledger entry is this charge's durable record; write
+        // it before the row repair, so a failing row write can never leave a
+        // paid milestone without any recorded charge.
+        await recordPaymentDiscountSnapshot(booking._id, booking.payment, paymentIntent.id, now);
         await repairPaymentRow(bookingId, paymentIntent);
         await applyPaidCheckoutBenefits(bookingId, paymentIntent.id, now);
-        await recordPaymentDiscountSnapshot(booking._id, booking.payment, paymentIntent.id, now);
         return;
       }
 
+      // 19E round 5: durable charge record first (see above).
+      await recordPaymentDiscountSnapshot(booking._id, booking.payment, paymentIntent.id, now);
       // Upsert: a promotion that stopped after creating the Booking left no row.
+      await adoptUnsettledPaymentRow(updated, paymentIntent.id);
       await upsertPaymentRow(
         updated,
         {
@@ -708,11 +755,11 @@ async function handlePaymentIntentSucceeded(paymentIntent: Stripe.PaymentIntent,
       // confirmPayment flips the status but never applies the checkout
       // benefits, and any earlier writer may have stopped before the Payment
       // row or a benefit: finish what is missing (each step is idempotent).
+      // Duplicate delivery, Stripe retry or confirmPayment won the race: record
+      // the discount snapshot if it is still missing (idempotent), first (19E).
+      await recordPaymentDiscountSnapshot(booking._id, booking.payment, paymentIntent.id, now);
       await repairPaymentRow(bookingId, paymentIntent);
       await applyPaidCheckoutBenefits(bookingId, paymentIntent.id, now);
-      // Duplicate delivery, Stripe retry or confirmPayment won the race: record
-      // the discount snapshot if it is still missing (idempotent).
-      await recordPaymentDiscountSnapshot(booking._id, booking.payment, paymentIntent.id, now);
     }
   } finally {
     // A previous writer or retry may already have settled this milestone.
@@ -1081,7 +1128,19 @@ async function handleChargeRefunded(charge: Stripe.Charge) {
   const currentBookingRefundAmount = Number(booking.payment.refundAmount) || 0;
   const bookingRefundChanged = Math.abs(bookingRefundAmount - currentBookingRefundAmount) > 0.01;
   if (hasBookingRefund) {
-    if (bookingRefundAmount >= totalAmount - 0.01) {
+    // QA1 F3 (round 5): a negotiated refund can return a whole milestone
+    // checkout while a completed milestone stays paid. executeRefund records
+    // that as a partial refund of the booking (the completed milestones are
+    // still invoiced and paid out); this charge-level view must not turn it
+    // into a full refund (it did on staging: BK-2026-000090).
+    const otherMilestonePaid = (booking.milestonePayments || []).some((milestone: any, index: number) =>
+      index !== booking.payment!.milestoneIndex && milestone?.status === 'paid');
+    // Also when this webhook arrives first (a provider-dashboard refund never
+    // goes through executeRefund): another paid milestone keeps the booking
+    // partially refunded. A full-booking refund recorded separately
+    // (executeRefund set "refunded") is kept.
+    const keepsPartial = otherMilestonePaid && booking.payment.status !== 'refunded';
+    if (bookingRefundAmount >= totalAmount - 0.01 && !keepsPartial) {
       booking.payment.status = 'refunded';
       booking.status = 'refunded';
     } else {

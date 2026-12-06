@@ -1,12 +1,13 @@
 import { Request, Response } from "express";
 import connectDB from "../../config/db";
 import type { IUser } from "../../models/user";
+import SupportTicket from "../../models/supportTicket";
+import MeetingRequest from "../../models/meetingRequest";
 import {
   SUPPORT_LOCALES,
   SUPPORT_MEETING_DURATION_MINUTES,
   SUPPORT_REASON_LABELS,
-  SUPPORT_REASON_OPTIONS,
-  SUPPORT_REASON_IDS,
+  supportReasonOptionsForUserType,
 } from "../../constants/support";
 import { UserFacingError } from "../../utils/appErrors";
 import { sendHandlerError } from "../../utils/handlerErrors";
@@ -27,12 +28,27 @@ function supportUser(req: Request): IUser {
   return user;
 }
 
+async function customerHasSupportMeetingHistory(userId: unknown): Promise<boolean> {
+  const [meeting, legacy] = await Promise.all([
+    SupportTicket.exists({ userId, kind: "meeting" }),
+    MeetingRequest.exists({ userId }),
+  ]);
+  return Boolean(meeting || legacy);
+}
+
 export const getSupportCapabilities = async (req: Request, res: Response) => {
   try {
     const user = supportUser(req);
     await connectDB();
     const supportChatEnabled = await isSupportChatEnabled();
     const role = user.role as "customer" | "professional";
+    const reasonOptions = supportReasonOptionsForUserType(role);
+    // Customers have no meeting tab. The only exception is a former
+    // professional (role changed) who still owns meetings: they keep read and
+    // cancel access to that history, never booking.
+    const hasMeetingHistory = role === "professional"
+      ? true
+      : await customerHasSupportMeetingHistory(user._id);
     return res.status(200).json({
       success: true,
       data: {
@@ -40,6 +56,7 @@ export const getSupportCapabilities = async (req: Request, res: Response) => {
         channels: supportChannelsForRole(role, supportChatEnabled),
         canCreateTicket: true,
         canPlanMeeting: role === "professional",
+        hasMeetingHistory,
         canUseSupportChat: role === "professional" && supportChatEnabled,
         supportChatEnabled,
         // Legacy flag kept for older clients: support meeting booking is available.
@@ -51,8 +68,10 @@ export const getSupportCapabilities = async (req: Request, res: Response) => {
         meetingConfirmationRequiresLink: true,
         meetingDurationMinutes: SUPPORT_MEETING_DURATION_MINUTES,
         locales: [...SUPPORT_LOCALES],
-        ticketReasons: [...SUPPORT_REASON_IDS],
-        reasons: SUPPORT_REASON_OPTIONS,
+        // Customers never get the professional-only reasons (project creation,
+        // customer, availability / service area); the create API rejects them.
+        ticketReasons: reasonOptions.map((reason) => reason.id),
+        reasons: reasonOptions,
         reasonLabels: SUPPORT_REASON_LABELS,
       },
     });

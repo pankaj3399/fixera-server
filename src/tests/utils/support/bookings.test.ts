@@ -35,11 +35,11 @@ const booking = (overrides: Record<string, unknown> = {}) => ({
 describe('support booking labels', () => {
   it('uses the exact "Booking number - Project title - Customer or Professional name" format', () => {
     const snapshot = buildSupportBookingSnapshot(booking(), '507f1f77bcf86cd799439012');
-    expect(snapshot.label).toBe('BK-2026-000123 - Bathroom renovation - Janssens Bouw');
+    expect(snapshot.label).toBe('BK-2026-000123 - Bathroom renovation - piet');
     expect(snapshot).toMatchObject({
       bookingNumber: 'BK-2026-000123',
       projectTitle: 'Bathroom renovation',
-      counterpartyName: 'Janssens Bouw',
+      counterpartyName: 'piet',
     });
   });
 
@@ -54,7 +54,7 @@ describe('support booking labels', () => {
       booking(),
       '507f1f77bcf86cd799439012',
     );
-    expect(professionalWhoBookedAsCustomer.counterpartyName).toBe('Janssens Bouw');
+    expect(professionalWhoBookedAsCustomer.counterpartyName).toBe('piet');
   });
 
   it('falls back to the RFQ service type and professional name', () => {
@@ -69,10 +69,12 @@ describe('support booking labels', () => {
     expect(snapshot.counterpartyName).toBe('Piet Janssens');
   });
 
-  it('prefers company name, then name, then username', () => {
-    expect(professionalDisplayName({ businessInfo: { companyName: 'Bouw BV' }, name: 'Piet', username: 'p' })).toBe('Bouw BV');
-    expect(professionalDisplayName({ name: 'Piet', username: 'p' })).toBe('Piet');
+  it('prefers the public username (as in chat), then name, never the company name', () => {
+    // Round 5 (S-2): the username shown in chat, never the company name.
+    expect(professionalDisplayName({ businessInfo: { companyName: 'Bouw BV' }, name: 'Piet', username: 'p' })).toBe('p');
+    expect(professionalDisplayName({ businessInfo: { companyName: 'Bouw BV' }, name: 'Piet' })).toBe('Piet');
     expect(professionalDisplayName({ username: 'p' })).toBe('p');
+    expect(professionalDisplayName({})).toBe('Professional');
   });
 });
 

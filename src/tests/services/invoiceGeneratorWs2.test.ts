@@ -49,6 +49,9 @@ const pdfText = async (booking: any, kind: "customer" | "self_bill"): Promise<st
   return concatenatePdfHexText(extractPdfStreamText(pdfBuffer));
 };
 
+// The euro glyph is not plain text in the PDF font.
+const ascii = (text: string): string => text.replace(/[^\x20-\x7E]/g, "");
+
 const baseBooking = (payment: any, extra: any = {}): any => ({
   _id: "booking-ws2",
   bookingNumber: "BK-WS2",
@@ -92,13 +95,15 @@ describe("partial-refund invoices", () => {
       baseBooking(refundedPayment, { cancellation: { adminResolutionNote: "Admin approved partial" } }),
       "customer",
     );
-    expect(text).toContain("Original total");
-    expect(text).toContain("121.00");
-    expect(text).toContain("Refund");
-    expect(text).toContain("Professional no-show");
+    // Point 5 round 5: no separate "Original total" line; the service line
+    // keeps its full price and the refund (net) is its own deduction line, so
+    // 100.00 - 17.36 + VAT 17.36 (21 % of the remaining 82.64) = 100.00.
+    expect(text).not.toContain("Original total");
+    expect(ascii(text)).toContain("Service (21% VAT)100.00");
+    expect(ascii(text)).toContain("Refund: Professional no-show (29/10/2026)-17.36");
     expect(text).toContain("Admin approved partial");
-    // Remaining total: 100.00
-    expect(text).toContain("100.00");
+    expect(ascii(text)).toContain("VAT (21%)17.36");
+    expect(ascii(text)).toContain("TOTAL100.00");
   });
 
   it("reconciles PDF and UBL to the retained payment after exactly one refund", async () => {
@@ -114,10 +119,13 @@ describe("partial-refund invoices", () => {
 
   it("reduces the supplier invoice by the same remainder", async () => {
     const text = await pdfText(baseBooking(refundedPayment), "self_bill");
-    expect(text).toContain("Refund");
-    // 300 * (100/121) = 247.93 net, +21% VAT = 300.00
-    expect(text).toContain("247.93");
-    expect(text).toContain("300.00");
+    // Point 5 round 5: the refund comes out of the professional's share and
+    // Fixtract keeps its commission: 300.00 - 17.36 (refund net) = 282.64,
+    // +21 % VAT 59.35 = 341.99 (it used to be scaled to 247.93).
+    expect(ascii(text)).toContain("Service (21% VAT)300.00");
+    expect(ascii(text)).toContain("Refund: Professional no-show (29/10/2026)-17.36");
+    expect(ascii(text)).toContain("VAT (21%)59.35");
+    expect(ascii(text)).toContain("TOTAL341.99");
   });
 });
 

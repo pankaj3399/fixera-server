@@ -220,3 +220,19 @@ describe('legacy MeetingRequest filters', () => {
     expect(page2.map((item) => item._id)).toEqual(['d']);
   });
 });
+
+describe('ticket number search across prefixes (round 5 S-2)', () => {
+  const regexFor = (q: string): RegExp => {
+    const filter = buildSupportTicketFilter(parseSupportListQuery({ q })) as Record<string, any>;
+    const or = (filter.$or ?? filter.$and?.find((c: any) => c.$or)?.$or) as any[];
+    return or.find((c) => c.ticketNumber).ticketNumber as RegExp;
+  };
+
+  it('still finds legacy SUP numbers and the new TIC numbers', () => {
+    expect(regexFor('SUP-2026-000001').test('SUP-2026-000001')).toBe(true);
+    expect(regexFor('TIC-2026-000001').test('TIC-2026-000001')).toBe(true);
+    expect(regexFor('2026-000001').test('SUP-2026-000001')).toBe(true);
+    expect(regexFor('2026-000001').test('TIC-2026-000001')).toBe(true);
+    expect(regexFor('tic-2026').test('TIC-2026-000007')).toBe(true);
+  });
+});
