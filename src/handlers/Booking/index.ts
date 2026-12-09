@@ -59,7 +59,7 @@ import {
   buildBookingListOverview,
   selectedPriceModel,
 } from "../../utils/bookingDetails/overviewRows";
-import { loadOverviewRefundLedgers, loadSettledMilestoneTotals } from "../../utils/paymentRefundLedger";
+import { loadMilestonePayoutSummaries, loadOverviewRefundLedgers, loadSettledMilestoneTotals } from "../../utils/paymentRefundLedger";
 import { bookingServiceExpression, countPaymentsByService, countPaymentsByStatus } from "../../utils/paymentFacetCounts";
 import { safeErrorSummary } from "../../utils/safeErrorLog";
 import { snapshotQuestionDefinitions } from '../../utils/bookingDetails/snapshot';
@@ -1650,6 +1650,15 @@ export const getMyBookings = async (req: Request, res: Response, next: NextFunct
     } catch (milestoneTotalsError) {
       console.error('Get bookings: milestone payment ledger read failed; milestone paid price left as recorded:', safeErrorSummary(milestoneTotalsError));
     }
+    // Milestone payouts are only shown to the professional (round 6 G).
+    let milestonePayouts: Awaited<ReturnType<typeof loadMilestonePayoutSummaries>> | null = null;
+    if (viewerRole === 'professional') {
+      try {
+        milestonePayouts = await loadMilestonePayoutSummaries(bookings.map((booking) => booking._id as any));
+      } catch (milestonePayoutError) {
+        console.error('Get bookings: milestone payout read failed; milestone payout left as the latest checkout:', safeErrorSummary(milestonePayoutError));
+      }
+    }
     const visibleBookings = bookings.map((booking) => {
       const ownerId = referenceId((booking.project as any)?.professionalId);
       const source = !booking.professional && ownerId && projectOwners.has(ownerId)
@@ -1672,6 +1681,7 @@ export const getMyBookings = async (req: Request, res: Response, next: NextFunct
             viewerRole,
             refundLedgers?.get(String(booking._id)) ?? OVERVIEW_LEDGER_NOT_LOADED,
             settledMilestoneTotals?.get(String(booking._id)) ?? null,
+            milestonePayouts?.get(String(booking._id)) ?? null,
           )
         : null;
       const projectOwnerId = referenceId((booking.project as any)?.professionalId);
