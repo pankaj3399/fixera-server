@@ -19,6 +19,7 @@ import { getCheckoutCommissionPercent } from "../utils/checkoutCommission";
 import { supplierVatDecisionParams } from "../utils/supplierPayoutVat";
 import { commissionedExtraCostAmount, customerUnitPrice } from "../utils/customerPricing";
 import { getInvoicePayment } from "../utils/invoiceSettlement";
+import { normalizeVatRate } from "../utils/vatLineCalculation";
 import {
   calculateInvoiceSideTotals,
   calculateSupplierInvoiceNet,
@@ -584,17 +585,19 @@ const getRawPricingLinesForUbl = (
   const reverseCharge = options.selfBilling
     ? Boolean(supplierVat?.reverseCharge)
     : Boolean(booking.payment?.reverseCharge);
-  const vatRate = options.selfBilling
+  // Two decimals: a stored rate derived from rounded amounts (20.999) would
+  // otherwise split one rate into two VAT groups and match no Odoo tax.
+  const vatRate = normalizeVatRate(options.selfBilling
     ? (supplierVat?.appliedRate || 0)
-    : (booking.payment?.vatRate || 0);
+    : (booking.payment?.vatRate || 0));
   if (manualLines?.length) {
     const manualReverseCharge = Boolean(booking.payment?.reverseCharge);
     const lines = manualLines.map((line: any) => ({
       description: String(line.description || "Manual correction"),
       amount: moneyNumber(line.amount),
       price: moneyNumber(line.amount),
-      vatRate: moneyNumber(line.vatRate),
-      vatAmount: manualReverseCharge ? 0 : Math.round(moneyNumber(line.amount) * moneyNumber(line.vatRate)) / 100,
+      vatRate: normalizeVatRate(line.vatRate),
+      vatAmount: manualReverseCharge ? 0 : Math.round(moneyNumber(line.amount) * normalizeVatRate(line.vatRate)) / 100,
       vatLabel: line.vatLabel,
       quantity: Number.isFinite(Number(line.quantity)) ? Number(line.quantity) : undefined,
       unitPrice: Number.isFinite(Number(line.unitPrice)) ? Number(line.unitPrice) : undefined,
@@ -603,9 +606,20 @@ const getRawPricingLinesForUbl = (
     const totals = calculateInvoiceSideTotals({
       lines,
       reverseCharge: manualReverseCharge,
-      vatRate: moneyNumber(booking.payment?.vatRate),
+      vatRate: normalizeVatRate(booking.payment?.vatRate),
       vatLabel: booking.payment?.vatLabel,
     });
+    // A partial-refund credit states its exact VAT (the refunded gross split
+    // into net and VAT). At the statutory rate the per-line VAT can differ by
+    // a cent; the stated amount stays, on the last line, as on the PDF.
+    const statedVat = Number(booking.payment?.vatAmount);
+    const vatDelta = roundUblMoney(statedVat - totals.vatAmount);
+    if (booking.__manualExactAmounts && !manualReverseCharge && lines.length && Number.isFinite(statedVat)
+      && vatDelta !== 0 && Math.abs(vatDelta) <= 0.011) {
+      lines[lines.length - 1].vatAmount = roundUblMoney(lines[lines.length - 1].vatAmount + vatDelta);
+      totals.vatAmount = roundUblMoney(statedVat);
+      totals.totalWithVat = roundUblMoney(totals.netAmount + totals.vatAmount);
+    }
     return { lines, totals };
   }
   // Milestone bookings: the stored breakdown only covers the last charged
@@ -615,13 +629,13 @@ const getRawPricingLinesForUbl = (
     && Array.isArray(currentQuote?.pricingLines)
     && currentQuote.pricingLines.length > 0;
   let baseLines: UblLine[] = basis.milestoneActive && !options.selfBilling
-    ? invoiceSettledServiceLines(booking).map(line => ({ ...line, price: line.amount }))
+    ? invoiceSettledServiceLines(booking).map(line => ({ ...line, vatRate: normalizeVatRate(line.vatRate), price: line.amount }))
     : preferQuoteLines
     ? currentQuote.pricingLines.map((line: any) => ({
       description: line.description,
       amount: moneyNumber(line.price),
       price: moneyNumber(line.price),
-      vatRate: moneyNumber(line.vatRate),
+      vatRate: normalizeVatRate(line.vatRate),
       vatAmount: 0,
       vatLabel: line.vatLabel,
     }))
@@ -630,7 +644,7 @@ const getRawPricingLinesForUbl = (
       description: line.description,
       amount: moneyNumber(line.netAmount),
       price: moneyNumber(line.netAmount),
-      vatRate: line.vatRate,
+      vatRate: normalizeVatRate(line.vatRate),
       vatAmount: moneyNumber(line.vatAmount),
       vatLabel: line.vatLabel,
     }))
@@ -639,7 +653,7 @@ const getRawPricingLinesForUbl = (
           description: line.description,
           amount: moneyNumber(line.price),
           price: moneyNumber(line.price),
-          vatRate: options.selfBilling ? vatRate : moneyNumber(line.vatRate),
+          vatRate: options.selfBilling ? vatRate : normalizeVatRate(line.vatRate),
           vatAmount: 0,
           vatLabel: line.vatLabel,
         }))
@@ -2521,6 +2535,26 @@ export const buildPartialRefundDescription = (args: {
   return `Partial refund of ${args.amount.toFixed(2)} ${args.currency}${dateLabel}${reasonLabel}${descriptionLabel}`;
 };
 
+/**
+ * The statutory VAT rate of the invoice a partial-refund credit corrects: the
+ * customer rate, or the rate of the ISSUED self-bill (its VAT over its net),
+ * never a newly resolved supplier tax setting.
+ */
+const creditNominalVatRate = (booking: any, side: "customer" | "supplier"): number => {
+  if (side === "customer") return normalizeVatRate(booking.payment?.vatRate);
+  const issued = booking.payment?.invoiceSettlementBasis?.supplier;
+  const net = Number(issued?.netAmount);
+  const vat = Number(issued?.vatAmount);
+  if (!(net > 0) || !(vat >= 0)) return normalizeVatRate(booking.payment?.vatRate);
+  const issuedRatio = (vat / net) * 100;
+  // The ratio of rounded amounts is only near the rate; the recorded decision
+  // names it exactly when it matches the issued document.
+  const decided = Number(booking.__supplierVatDecision?.appliedRate);
+  return Number.isFinite(decided) && Math.abs(decided - issuedRatio) < 0.5
+    ? normalizeVatRate(decided)
+    : normalizeVatRate(issuedRatio);
+};
+
 /** Manual-correction input for one side of a partial-refund credit note. */
 export const buildPartialRefundCreditInput = (args: {
   side: "customer" | "supplier";
@@ -2633,7 +2667,7 @@ const retryRecordedPartialCredit = async (
     const xml = ublUrl && await downloadBufferFromS3(ublUrl);
     if (!ublUrl || !xml) throw new Error('The original partial credit UBL is unavailable; dispatch remains queued.');
     const input = buildPartialRefundCreditInput({ side, net: fact.netAmount, vat: fact.vatAmount,
-      vatRate: effectiveVatRateForCredit(fact.netAmount, fact.vatAmount, booking.payment.vatRate),
+      vatRate: effectiveVatRateForCredit(fact.netAmount, fact.vatAmount, creditNominalVatRate(booking, side)),
       reverseCharge: fact.vatAmount === 0, currency: booking.payment.currency || 'EUR',
       relatedInvoiceNumber: booking.payment[`${prefix}RelatedInvoiceNumber`], description: 'Partial refund',
     });
@@ -2750,7 +2784,7 @@ export async function ensurePartialRefundCreditArtifacts(
         description: resolveInvoiceRefundDescription(booking, booking.payment.refundReason),
         timeZone: resolveBookingEmailTimeZone(booking as any, (booking as any).professional) });
       const artifact = await createManualInvoiceArtifact(bookingId, undefined, buildPartialRefundCreditInput({
-        side, net, vat, vatRate: effectiveVatRateForCredit(net, vat, booking.payment.vatRate),
+        side, net, vat, vatRate: effectiveVatRateForCredit(net, vat, creditNominalVatRate(booking, side)),
         reverseCharge: vat === 0 && Boolean(side === "customer" ? booking.payment.reverseCharge : getSupplierVatContext(booking, platform).reverseCharge),
         currency, relatedInvoiceNumber, description,
       }), { key, side, refundAmount: delta, netAmount: net, vatAmount: vat, generationClaim: claimed });
@@ -2780,6 +2814,7 @@ const applyManualParty = (booking: any, input: ManualInvoiceCorrectionInput): an
     selectedExtraOptions: [],
     extraCosts: [],
     __manualInvoiceLines: input.lines,
+    __manualExactAmounts: Boolean(input.exactAmounts),
   };
 };
 

@@ -100,10 +100,14 @@ describe("leavesBillableRemainder", () => {
 });
 
 describe("effectiveVatRateForCredit", () => {
-  it("finds the rate that reproduces the split to the cent", async () => {
+  it("keeps the statutory rate when it reproduces the VAT within a cent", async () => {
     const { effectiveVatRateForCredit } = await import("../../utils/invoiceAccounting");
-    // €21.00 has no exact 21% split (17.36 + 3.64): effective rate reconciles it.
-    const rate = effectiveVatRateForCredit(17.36, 3.64, 21);
+    // €21.00 has no exact 21% split (17.36 + 3.64): the credit still carries
+    // 21%, the rate Odoo has a tax for (a 20.97% credit had no tax and no VAT).
+    expect(effectiveVatRateForCredit(17.36, 3.64, 21)).toBe(21);
+    expect(effectiveVatRateForCredit(17.36, 3.64, 20.999)).toBe(21);
+    // Without a statutory rate the effective rate reconciles the split.
+    const rate = effectiveVatRateForCredit(17.36, 3.64, 0);
     expect(Math.round((17.36 * rate) / 100 * 100) / 100).toBe(3.64);
     expect(effectiveVatRateForCredit(100, 21, 21)).toBe(21);
     expect(effectiveVatRateForCredit(100, 0, 0)).toBe(0);

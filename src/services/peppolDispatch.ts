@@ -4,6 +4,7 @@ import { PEPPOL_DISPATCH_STATUSES, type PeppolDispatchStatus } from "../constant
 import PlatformSettings from "../models/platformSettings";
 import { parseVatCountryCode, normalizeVatCountry } from "../utils/vatManagement";
 import { reconcileUnitPrice, roundLineAmount } from "../utils/invoiceLineQuantity";
+import { normalizeVatRate } from "../utils/vatLineCalculation";
 import { getInvoicePayment } from "../utils/invoiceSettlement";
 import {
   discoverOdooAccountingConfig,
@@ -268,10 +269,35 @@ export const resolvePeppolRecipient = (
 export const getInvoiceVatRates = (lines: Array<{ vatRate?: number }>): number[] => {
   const rates = new Set<number>();
   for (const line of lines) {
-    const rate = Number(line.vatRate);
-    if (Number.isFinite(rate) && rate > 0) rates.add(rate);
+    const rate = normalizeVatRate(line.vatRate);
+    if (rate > 0) rates.add(rate);
   }
   return [...rates].sort((a, b) => a - b);
+};
+
+// Distinct statutory rates are at least 0.1 point apart (8 and 8.1), so a
+// rate this close to an Odoo tax is that tax plus rounding noise.
+const ODOO_TAX_RATE_TOLERANCE = 0.05;
+
+/**
+ * The Odoo tax for a VAT rate. Odoo keys its taxes by their percentage
+ * ("21"); a rate derived from rounded amounts (20.999, 21.00) still names the
+ * same tax, so the lookup tries the exact key, the two-decimal rate and then
+ * the nearest configured rate within a twentieth of a point.
+ */
+export const resolveOdooTaxId = (taxIdsByRate: Record<string, number>, vatRate: unknown): number | undefined => {
+  const raw = Number(vatRate);
+  if (!Number.isFinite(raw) || raw <= 0) return undefined;
+  const exact = taxIdsByRate[String(raw)] ?? taxIdsByRate[String(normalizeVatRate(raw))];
+  if (exact) return exact;
+  let best: { id: number; distance: number } | undefined;
+  for (const [key, id] of Object.entries(taxIdsByRate)) {
+    const distance = Math.abs(Number(key) - raw);
+    if (id && Number.isFinite(distance) && distance <= ODOO_TAX_RATE_TOLERANCE && (!best || distance < best.distance)) {
+      best = { id, distance };
+    }
+  }
+  return best?.id;
 };
 
 export const validateOdooTaxCoverage = (
@@ -279,7 +305,7 @@ export const validateOdooTaxCoverage = (
   requiredRates: number[],
   reverseChargeRequired = true,
 ): { ok: boolean; missingRates: number[]; missingReverseCharge: boolean } => {
-  const missingRates = requiredRates.filter((rate) => rate > 0 && !config.taxIdsByRate[String(rate)]);
+  const missingRates = requiredRates.filter((rate) => rate > 0 && !resolveOdooTaxId(config.taxIdsByRate, rate));
   const missingReverseCharge = reverseChargeRequired && !config.reverseChargeTaxId;
   return { ok: missingRates.length === 0 && !missingReverseCharge, missingRates, missingReverseCharge };
 };
@@ -428,11 +454,7 @@ const getTaxIdsForLine = (
   if (reverseCharge) {
     return config.reverseChargeTaxId ? [config.reverseChargeTaxId] : [];
   }
-  const vatRate = Number(line.vatRate ?? 0);
-  if (vatRate <= 0) {
-    return [];
-  }
-  const taxId = config.taxIdsByRate[String(vatRate)];
+  const taxId = resolveOdooTaxId(config.taxIdsByRate, line.vatRate ?? 0);
   return taxId ? [taxId] : [];
 };
 

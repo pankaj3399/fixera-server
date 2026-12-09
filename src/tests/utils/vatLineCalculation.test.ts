@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { calculateVatFromPricingLines } from "../../utils/vatLineCalculation";
+import { calculateVatFromPricingLines, normalizeVatRate } from "../../utils/vatLineCalculation";
 
 describe("calculateVatFromPricingLines", () => {
   it("returns null when there are no valid lines", () => {
@@ -88,5 +88,31 @@ describe("calculateVatFromPricingLines", () => {
       { description: "Taxed part", price: 100, vatRate: 21 },
     ]);
     expect(result!.reverseCharge).toBe(false);
+  });
+
+  it("keeps the shared line rate instead of a rate derived from rounded amounts", () => {
+    // Per-line VAT rounding: 3 x round(0.05 x 21%) = 0.03 on 0.15, i.e. 20%.
+    const result = calculateVatFromPricingLines([
+      { price: 0.05, vatRate: 21 },
+      { price: 0.05, vatRate: 21 },
+      { price: 0.05, vatRate: 21 },
+    ]);
+    expect(result!.vatAmount).toBe(0.03);
+    expect(result!.vatRate).toBe(21);
+  });
+
+  it("rounds a blended rate of mixed lines to two decimals", () => {
+    const result = calculateVatFromPricingLines([
+      { price: 100, vatRate: 6 },
+      { price: 200, vatRate: 21 },
+    ], 299.99);
+    expect(result!.vatRate).toBe(Math.round(result!.vatRate * 100) / 100);
+  });
+
+  it("normalizes VAT rates to two decimals", () => {
+    expect(normalizeVatRate(20.999)).toBe(21);
+    expect(normalizeVatRate("8.1")).toBe(8.1);
+    expect(normalizeVatRate(5.5)).toBe(5.5);
+    expect(normalizeVatRate(undefined)).toBe(0);
   });
 });

@@ -25,7 +25,7 @@ vi.mock("../../models/invoiceSequence", () => ({
   default: { findOneAndUpdate: mocks.invoiceSequence },
 }));
 
-import { buildUblInvoiceXml } from "../../services/invoiceArtifacts";
+import { buildUblInvoiceXml, getPeppolLineItems, getPricingLinesForUbl } from "../../services/invoiceArtifacts";
 import { generateBookingInvoice } from "../../services/invoiceGenerator";
 
 const platform = { name: "Qlab BV", vatNumber: "BE1002103337", country: "BE" };
@@ -202,6 +202,27 @@ describe("Point 5 round 5: partial refund invoices (BK-2026-000150)", () => {
     const sup = ublFacts(buildUblInvoiceXml(vatBooking, "SUP-VAT", new Date(), { selfBilling: true, platform }));
     expect(sup.taxExclusive).toBe(168.39);
     expect(sup.taxInclusive).toBe(203.75);
+  });
+
+  it("round 6 B/I: a stored rate with rounding noise (20.999) still gives one 21% VAT group on FIX and SUP", () => {
+    const vatBooking = bk150(
+      { reverseCharge: false, vatRate: 20.999, vatAmount: 86.24, totalWithVat: 496.92 },
+      { __supplierVatDecision: { reverseCharge: false, appliedRate: 21 } },
+    );
+    vatBooking.__settledPayments[0] = { ...vatBooking.__settledPayments[0], reverseCharge: false, vatRate: 20.999, vatAmount: 86.24, totalWithVat: 496.92 };
+    for (const selfBilling of [false, true]) {
+      const xml = buildUblInvoiceXml(vatBooking, selfBilling ? "SUP-VAT" : "FIX-VAT", new Date(), { selfBilling, platform });
+      const facts = ublFacts(xml);
+      const subtotals = [...xml.matchAll(/<cac:TaxSubtotal>([\s\S]*?)<\/cac:TaxSubtotal>/g)];
+      expect(subtotals).toHaveLength(1);
+      expect(subtotals[0][1]).toContain("<cbc:Percent>21.00</cbc:Percent>");
+      expect(facts.taxTotal).toBeGreaterThan(0);
+      expect(cents(facts.taxTotal)).toBe(cents(Number(subtotals[0][1].match(/<cbc:TaxAmount[^>]*>([^<]+)</)![1])));
+      // The Odoo move lines: every line, the refund included, at 21%.
+      const items = getPeppolLineItems(getPricingLinesForUbl(vatBooking, { selfBilling, platform }));
+      expect(items.some((line) => line.description === "Refund")).toBe(true);
+      for (const line of items) expect(line.vatRate).toBe(21);
+    }
   });
 
   it("a booking without a refund keeps its invoice lines unchanged", async () => {

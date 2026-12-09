@@ -254,6 +254,28 @@ describe("ensurePartialRefundCreditArtifacts", () => {
     expect(supText).toContain("21.01");
   });
 
+  it("round 6 B: a credit that has no exact 21% split keeps 21% VAT in the UBL and the Odoo lines", async () => {
+    mocks.bookingFindById.mockImplementation(() => chainQuery(baseBooking(basePayment())));
+    expect(await ensurePartialRefundCreditArtifacts("booking-1")).toBe("credited");
+    const xmlTexts = mocks.upload.mock.calls
+      .filter((call) => String(call[1]).endsWith(".xml"))
+      .map((call) => (call[0] as Buffer).toString("utf8"));
+    const fixXml = xmlTexts.find((xml) => xml.includes("FIX-CN-")) || "";
+    const subtotal = fixXml.match(/<cac:TaxSubtotal>([\s\S]*?)<\/cac:TaxSubtotal>/)?.[1] || "";
+    expect(subtotal).toContain("<cbc:Percent>21.00</cbc:Percent>");
+    expect(subtotal).toMatch(/<cbc:TaxableAmount[^>]*>-?17\.36</);
+    expect(subtotal).toMatch(/<cbc:TaxAmount[^>]*>-?3\.64</);
+    expect(fixXml).toMatch(/<cbc:TaxInclusiveAmount[^>]*>-?21\.00</);
+    // Every Odoo line carries a statutory rate, so each maps to an Odoo tax.
+    for (const [args] of mocks.peppol.mock.calls as any[]) {
+      expect(args.lineItems.length).toBeGreaterThan(0);
+      for (const line of args.lineItems) expect(line.vatRate).toBe(21);
+      expect(args.vatRate).toBe(21);
+    }
+    const customer = (mocks.peppol.mock.calls as any[]).find(([args]) => args.side === "customer")?.[0];
+    expect(customer.totalWithVat).toBe(21);
+  });
+
   it("is idempotent: a retry never issues a second credit note", async () => {
     mocks.bookingFindById.mockImplementation(() =>
       chainQuery(
