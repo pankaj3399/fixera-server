@@ -204,4 +204,81 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     const ledger = (await loadOverviewRefundLedgers([id])).get(String(id));
     expect(ledger).toEqual({ loaded: true, refunds: [{ amount: 100, kind: 'booking', status: 'succeeded' }] });
   });
+
+  // ── A: a payout above what is left of its charge ───────────────────────────
+  const seedOverCharge = async () => insertBooking({
+    status: 'cancelled',
+    quote: { amount: 375, currency: 'EUR', description: 'Paint' },
+    vatDecision: { action: 'standard_rate', country: 'BE', standardRate: 21, appliedRate: 0, reverseCharge: true },
+    payment: {
+      status: 'partially_refunded', currency: 'EUR', stripePaymentIntentId: 'pi_bk146', stripeChargeId: 'ch_bk146',
+      amount: 300, netAmount: 300, vatAmount: 0, vatRate: 0, totalWithVat: 300, reverseCharge: true,
+      platformCommission: 0, professionalPayout: 375, transferStatus: 'pending',
+      // A platform-funded discount: the customer paid less than the payout.
+      discount: { pointsDiscountAmount: 75, totalDiscount: 75, originalAmount: 375 },
+      refundAmount: 100, refundedAt: new Date(Date.now() - 60 * 60 * 1000),
+    },
+  });
+  const refundedCharge = () => ({ ...charge('ch_bk146', 30000), amount: 30000, amount_refunded: 10000 });
+
+  it('A: funds the payout from what is left of the charge and only the rest from the platform balance', async () => {
+    const id = await seedOverCharge();
+    stripeMocks.chargeRetrieve.mockResolvedValue(refundedCharge());
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: true, outcome: 'transferred' });
+    // Payout 375 - refund 100 = 275; the charge has 200 left after its refund.
+    const calls = stripeMocks.transferCreate.mock.calls.map(([params, options]) => ({ params, options }));
+    expect(calls).toHaveLength(2);
+    expect(calls[0].params).toMatchObject({ amount: 7500 });
+    expect(calls[0].params.source_transaction).toBeUndefined();
+    expect(calls[1].params).toMatchObject({ amount: 20000, source_transaction: 'ch_bk146' });
+    const stored: any = await Booking.findById(id).lean();
+    expect(stored.payment).toMatchObject({ status: 'partially_refunded', transferStatus: 'succeeded', transferAmount: 20000,
+      balanceTopUpAmount: 7500, balanceTopUpCurrency: 'EUR' });
+  });
+
+  it('A: a failed platform part keeps the reason and a retry sends it under a new key, never twice', async () => {
+    const id = await seedOverCharge();
+    stripeMocks.chargeRetrieve.mockResolvedValue(refundedCharge());
+    const insufficient = Object.assign(new Error('Your account has insufficient funds.'), { type: 'StripeInvalidRequestError', statusCode: 400 });
+    stripeMocks.transferCreate.mockRejectedValueOnce(insufficient);
+    const failed = await captureAndTransferPayment(String(id));
+    expect(failed).toMatchObject({ success: false, error: { code: 'TRANSFER_FAILED' } });
+    let stored: any = await Booking.findById(id).lean();
+    expect(stored.payment.transferStatus).toBe('failed');
+    expect(stored.payment.transferFailureReason).toMatch(/insufficient funds/);
+    expect(stored.payment.transferIdempotencyKey).toBeUndefined();
+    const row: any = await Payment.findOne({ booking: id }).lean();
+    expect(row).toMatchObject({ status: 'partially_refunded', transferStatus: 'failed' });
+    // Only the platform part was attempted.
+    expect(stripeMocks.transferCreate).toHaveBeenCalledTimes(1);
+    const firstKey = stripeMocks.transferCreate.mock.calls[0][1].idempotencyKey;
+
+    // Retry: the platform part under a new key, then the charge part.
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: true });
+    expect(stripeMocks.transferCreate).toHaveBeenCalledTimes(3);
+    expect(stripeMocks.transferCreate.mock.calls[1][1].idempotencyKey).not.toBe(firstKey);
+    stored = await Booking.findById(id).lean();
+    expect(stored.payment).toMatchObject({ transferStatus: 'succeeded', transferAmount: 20000, balanceTopUpAmount: 7500 });
+  });
+
+  it('A: a recorded platform part is not sent again when the charge part is retried', async () => {
+    const id = await seedOverCharge();
+    stripeMocks.chargeRetrieve.mockResolvedValue(refundedCharge());
+    const rejected = Object.assign(new Error('Destination account is restricted.'), { type: 'StripeInvalidRequestError', statusCode: 400 });
+    let transfers = 0;
+    stripeMocks.transferCreate.mockImplementation(async (params: any) => {
+      transfers += 1;
+      if (transfers === 2) throw rejected;
+      return { id: `tr_${transfers}`, destination_payment: `py_${transfers}`, amount: params.amount };
+    });
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: false, error: { code: 'TRANSFER_FAILED' } });
+    let stored: any = await Booking.findById(id).lean();
+    expect(stored.payment).toMatchObject({ transferStatus: 'failed', balanceTopUpTransferId: 'tr_1', balanceTopUpAmount: 7500 });
+    expect(stored.payment.transferFailureReason).toMatch(/Destination account is restricted/);
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: true });
+    const amounts = stripeMocks.transferCreate.mock.calls.map(([params]) => params.amount);
+    expect(amounts).toEqual([7500, 20000, 20000]);
+    stored = await Booking.findById(id).lean();
+    expect(stored.payment).toMatchObject({ transferStatus: 'succeeded', stripeTransferId: 'tr_3', balanceTopUpAmount: 7500 });
+  });
 });

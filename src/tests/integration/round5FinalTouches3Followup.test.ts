@@ -299,12 +299,17 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     });
     stripeMocks.chargeRetrieve.mockResolvedValue(charge('ch_bk134', 16953));
     expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: true });
-    const [params] = stripeMocks.transferCreate.mock.calls[0];
     // Before: blocked as "does not reconcile" and nothing was recorded.
-    expect(params.amount).toBe(25174);
-    expect(params.source_transaction).toBeUndefined();
+    // Round 6 A: the charge funds what it holds (169.53), only the rest
+    // (82.21) comes from the platform balance; 251.74 in all.
+    const [topUp] = stripeMocks.transferCreate.mock.calls[0];
+    const [main] = stripeMocks.transferCreate.mock.calls[1];
+    expect(topUp).toMatchObject({ amount: 8221 });
+    expect(topUp.source_transaction).toBeUndefined();
+    expect(main).toMatchObject({ amount: 16953, source_transaction: 'ch_bk134' });
     const stored: any = await Booking.findById(id).lean();
-    expect(stored.payment).toMatchObject({ status: 'completed', transferStatus: 'succeeded', transferAmount: 25174, payoutTransferredGross: 251.74 });
+    expect(stored.payment).toMatchObject({ status: 'completed', transferStatus: 'succeeded', transferAmount: 16953,
+      balanceTopUpAmount: 8221, payoutTransferredGross: 251.74 });
   });
 
   // ── 19D ────────────────────────────────────────────────────────────────────

@@ -459,6 +459,14 @@ export interface IBooking extends Document {
     transferPendingSource?: string;
     transferPendingGross?: number;
     transferPendingVat?: number;
+    /**
+     * Round 6 A: the part of the payout its charge could not fund, sent from
+     * the platform balance as its own transfer (minor units).
+     */
+    balanceTopUpTransferId?: string;
+    balanceTopUpAmount?: number;
+    balanceTopUpCurrency?: string;
+    balanceTopUpAttempt?: number;
     /** Background payout retry: next due time and failed attempts (backoff). */
     payoutRetryAt?: Date;
     payoutRetryCount?: number;
@@ -1365,6 +1373,10 @@ const BookingSchema = new Schema({
     transferPendingSource: { type: String },
     transferPendingGross: { type: Number, min: 0 },
     transferPendingVat: { type: Number, min: 0 },
+    balanceTopUpTransferId: { type: String },
+    balanceTopUpAmount: { type: Number, min: 0 },
+    balanceTopUpCurrency: { type: String },
+    balanceTopUpAttempt: { type: Number, min: 0 },
     payoutRetryAt: { type: Date },
     payoutRetryCount: { type: Number, min: 0 },
     milestonePayoutDue: { type: Boolean },

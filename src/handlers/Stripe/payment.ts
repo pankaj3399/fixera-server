@@ -108,6 +108,8 @@ const ALLOWED_PAYMENT_OVERRIDE_KEYS = new Set([
   'transferredAt',
   'transferAmount',
   'transferCurrency',
+  'balanceTopUpTransferId',
+  'balanceTopUpAmount',
   'refundedAt',
   'canceledAt',
   'invoiceNumber',
@@ -2058,6 +2060,9 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
     let transferAmount = convertToStripeAmount(payoutGrossAmount, transferCurrency);
     let sourceTransaction: string | undefined = latestChargeId;
     let transferDestination: string = destinationAccountId;
+    // Round 6 A: the part of the payout the charge cannot fund (see below),
+    // sent from the platform balance as its own transfer.
+    let balanceTopUp = 0;
 
     // If Stripe settled the charge in another currency (e.g., USD), source_transaction transfers
     // must use that settlement currency. We compute payout proportionally in minor units.
@@ -2107,8 +2112,31 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
         // QA1 F1: compared with what is LEFT of the charge after its refunds
         // (a partial refund lowers it); the original amount let Stripe
         // reject every remainder payout above the refunded charge's rest.
+        // Round 6 A (BK-2026-000146, BK-2026-000135): the whole payout used
+        // to move to the platform balance as soon as it exceeded the charge
+        // by a cent. The platform balance only holds AVAILABLE funds while a
+        // charge's own funds are usable at once, so the payout failed
+        // ("insufficient funds"), and every retry recomputed the same
+        // platform-funded transfer. Now the charge funds what it can and only
+        // the difference comes from the platform balance, as a separate
+        // top-up transfer recorded on the payment (a recorded top-up is never
+        // sent again).
         const chargeLeft = await chargeTransferCapacity(charge, balanceTransaction.amount);
-        if (transferAmount > chargeLeft) {
+        const recordedTopUp = booking.payment.balanceTopUpTransferId
+          && String(booking.payment.balanceTopUpCurrency || '').toLowerCase() === transferCurrency
+          ? Math.max(0, Number(booking.payment.balanceTopUpAmount) || 0)
+          : 0;
+        const fromCharge = transferAmount - recordedTopUp;
+        if (!(fromCharge > 0)) {
+          throw new Error('The recorded platform top-up already covers this payout');
+        }
+        if (fromCharge <= chargeLeft) {
+          transferAmount = fromCharge;
+        } else if (chargeLeft > 0) {
+          balanceTopUp = fromCharge - chargeLeft;
+          transferAmount = chargeLeft;
+        } else {
+          transferAmount = fromCharge;
           sourceTransaction = undefined;
         }
       } catch (chargeInspectError: any) {
@@ -2164,6 +2192,62 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
       };
     }
 
+    if (balanceTopUp > 0) {
+      const topUpAttempt = Math.max(0, Math.floor(Number(booking.payment.balanceTopUpAttempt) || 0));
+      try {
+        // Same key for the same top-up until it is definitively rejected:
+        // a replay after a network error returns the transfer Stripe made.
+        const topUp = await stripe.transfers.create({
+          amount: balanceTopUp,
+          currency: transferCurrency,
+          destination: transferDestination,
+          metadata: {
+            ...buildTransferMetadata(
+              booking._id.toString(),
+              booking.bookingNumber || '',
+              '',
+              STRIPE_CONFIG.environment as 'production' | 'test'
+            ),
+            type: 'payout_balance_top_up',
+          },
+          description: `Payout for Booking #${booking.bookingNumber} (platform-funded part)`,
+        }, {
+          idempotencyKey: `payout-top-up:${booking._id}:${transferCurrency}:${balanceTopUp}:${transferDestination}:attempt-${topUpAttempt}`,
+        });
+        booking.payment.balanceTopUpTransferId = topUp.id;
+        booking.payment.balanceTopUpAmount = (Number(booking.payment.balanceTopUpAmount) || 0) + balanceTopUp;
+        booking.payment.balanceTopUpCurrency = transferCurrency.toUpperCase();
+        await booking.save();
+      } catch (topUpError: any) {
+        console.error(`Platform-funded payout part FAILED for booking ${booking._id}:`, topUpError?.message);
+        // Nothing of the payout was sent: the main transfer is not in flight.
+        if (!isAmbiguousTransferError(topUpError)) booking.payment.balanceTopUpAttempt = topUpAttempt + 1;
+        const reason = `The platform-funded part of the payout (${(balanceTopUp / 100).toFixed(2)} ${transferCurrency.toUpperCase()}) failed`
+          + `${topUpError?.message ? `: ${String(topUpError.message).slice(0, 300)}` : ''}. Add funds to the platform balance and retry the transfer.`;
+        booking.payment.status = settledStatus;
+        booking.payment.transferStatus = 'failed';
+        booking.payment.transferIdempotencyKey = undefined;
+        booking.payment.transferFailureReason = reason;
+        booking.payment.transferAttemptedAt = new Date();
+        await booking.save();
+        await Payment.findOneAndUpdate(
+          paymentRowFilter(booking),
+          buildPaymentUpsertBase(booking, {
+            status: settledStatus,
+            transferStatus: 'failed',
+            transferIdempotencyKey: undefined,
+            transferFailureReason: reason,
+            transferAttemptedAt: booking.payment.transferAttemptedAt,
+            capturedAt: booking.payment.capturedAt,
+            stripeChargeId: booking.payment.stripeChargeId,
+            metadata: { transferFailed: true, attemptedTransferCurrency: transferCurrency, attemptedTopUpAmount: balanceTopUp, bookingCurrency },
+          }, professional),
+          { upsert: true }
+        );
+        return { success: false, error: { code: 'TRANSFER_FAILED', message: reason } };
+      }
+    }
+
     let transfer;
     try {
       transfer = await stripe.transfers.create({
@@ -2214,7 +2298,12 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
         booking.payment.transferPendingGross = payoutGrossAmount;
         booking.payment.transferPendingVat = payoutVat;
       }
-      booking.payment.transferFailureReason = 'Professional transfer failed. Review the payment in the payment provider and retry the transfer.';
+      // Round 6 A: keep the provider's reason; the generic text hid why
+      // every retry failed (e.g. "insufficient funds" on the platform balance).
+      const providerReason = typeof transferError?.message === 'string' && transferError.message
+        ? ` Stripe: ${transferError.message.slice(0, 300)}`
+        : '';
+      booking.payment.transferFailureReason = `Professional transfer failed.${providerReason} Review the payment in the payment provider and retry the transfer.`;
       booking.payment.transferAttemptedAt = new Date();
       if (settledStatus === 'completed') {
         booking.payment.refundNotes = 'Transfer failed after capture. Funds are held in the platform account.';
@@ -2230,7 +2319,7 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
           transferIdempotencyKey: ambiguousTransferFailure
             ? booking.payment.transferIdempotencyKey
             : undefined,
-          transferFailureReason: 'Professional transfer failed. Review the payment in the payment provider and retry the transfer.',
+          transferFailureReason: booking.payment.transferFailureReason,
           transferAttemptedAt: booking.payment.transferAttemptedAt,
           capturedAt: booking.payment.capturedAt,
           stripeChargeId: booking.payment.stripeChargeId,
@@ -2292,6 +2381,10 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
         capturedAt: booking.payment.capturedAt,
         transferredAt: booking.payment.transferredAt,
         professionalPayout: booking.payment.professionalPayout,
+        ...(booking.payment.balanceTopUpTransferId ? {
+          balanceTopUpTransferId: booking.payment.balanceTopUpTransferId,
+          balanceTopUpAmount: booking.payment.balanceTopUpAmount,
+        } : {}),
         // QA1 N4: the record showed the original payout next to a smaller
         // transfer after a partial refund.
         ...(settledStatus === 'partially_refunded' ? { professionalPayoutAfterRefund: payoutMajorAmount } : {}),

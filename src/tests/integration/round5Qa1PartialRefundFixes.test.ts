@@ -276,22 +276,29 @@ describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mo
   });
 
   // ── F1 ─────────────────────────────────────────────────────────────────────
-  it('F1: a remainder payout above what is left of the refunded charge is funded from the platform balance', async () => {
+  it('F1: a remainder payout above what is left of the refunded charge takes only the rest from the platform balance', async () => {
     const id = await seedBk084();
     await payOutPartialRefundRemainder(String(id));
     expect(stripeMocks.refundList).toHaveBeenCalledWith(expect.objectContaining({ charge: 'ch_84' }));
-    expect(stripeMocks.transferCreate).toHaveBeenCalledTimes(1);
-    const [params] = stripeMocks.transferCreate.mock.calls[0];
     // 1315.00 > 1724.25 - 500 = 1224.25 left (the loyalty discount is
     // platform-funded). Before: compared with the original 1724.25 and sent
     // with source_transaction, which Stripe rejected.
-    expect(params).toMatchObject({ amount: 131500, currency: 'eur', destination: 'acct_qa1' });
-    expect(params.source_transaction).toBeUndefined();
+    // Round 6 A: the whole 1315.00 then went to the platform balance, which
+    // fails without available funds. The charge now funds its 1224.25 and
+    // only 90.75 comes from the platform balance.
+    expect(stripeMocks.transferCreate).toHaveBeenCalledTimes(2);
+    const [topUp] = stripeMocks.transferCreate.mock.calls[0];
+    const [params] = stripeMocks.transferCreate.mock.calls[1];
+    expect(topUp).toMatchObject({ amount: 9075, currency: 'eur', destination: 'acct_qa1' });
+    expect(topUp.source_transaction).toBeUndefined();
+    expect(params).toMatchObject({ amount: 122425, currency: 'eur', destination: 'acct_qa1', source_transaction: 'ch_84' });
     const stored: any = await Booking.findById(id).lean();
-    expect(stored.payment).toMatchObject({ status: 'partially_refunded', transferStatus: 'succeeded', transferAmount: 131500, payoutTransferredGross: 1315 });
+    expect(stored.payment).toMatchObject({ status: 'partially_refunded', transferStatus: 'succeeded', transferAmount: 122425,
+      balanceTopUpAmount: 9075, payoutTransferredGross: 1315 });
     // N4: the record carries the adjusted payout next to the original one.
     const row: any = await Payment.findOne({ booking: id }).lean();
-    expect(row).toMatchObject({ status: 'partially_refunded', professionalPayout: 1500, professionalPayoutAfterRefund: 1086.78, transferAmount: 131500 });
+    expect(row).toMatchObject({ status: 'partially_refunded', professionalPayout: 1500, professionalPayoutAfterRefund: 1086.78,
+      transferAmount: 122425, balanceTopUpAmount: 9075 });
   });
 
   it('F1: BK-085: the converted payout is rounded down and fits exactly in what is left of the charge', async () => {
