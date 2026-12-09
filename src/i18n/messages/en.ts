@@ -728,6 +728,7 @@ export const en = {
   "payment.payment_authorized_successfully": "Payment authorized successfully",
   "payment.payment_cannot_refunded_current_status": "Payment cannot be refunded in current status",
   "payment.earlier_milestone_transfer_failed": "Payment captured but the transfer of an earlier milestone to the professional failed. Retry the transfer after correcting the issue.",
+  "payment.platform_part_transfer_failed": "The platform-funded part of the payout ({amount} {currency}) failed{detail}. Add funds to the platform balance and retry the transfer.",
   "payment.payment_captured_but_transfer_professional_failed": "Payment captured but transfer to professional failed. Retry the transfer after correcting the issue.",
   "payment.payment_confirmation_received_awaiting_webhook": "Payment confirmation received, awaiting webhook",
   "payment.payment_has_already_been_processed_booking": "Payment has already been processed for this booking",

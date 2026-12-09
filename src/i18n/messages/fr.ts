@@ -728,6 +728,7 @@ export const fr: Record<MessageKey, string> = {
   "payment.payment_authorized_successfully": "Paiement autorisé avec succès",
   "payment.payment_cannot_refunded_current_status": "Le paiement ne peut pas être remboursé dans son statut actuel",
   "payment.earlier_milestone_transfer_failed": "Paiement encaissé, mais le virement d'une étape précédente au professionnel a échoué. Relancez le virement après avoir corrigé le problème.",
+  "payment.platform_part_transfer_failed": "La part du versement financée par la plateforme ({amount} {currency}) a échoué{detail}. Approvisionnez le solde de la plateforme et relancez le virement.",
   "payment.payment_captured_but_transfer_professional_failed": "Paiement encaissé, mais le virement au professionnel a échoué. Relancez le virement après avoir corrigé le problème.",
   "payment.payment_confirmation_received_awaiting_webhook": "Confirmation de paiement reçue, en attente du webhook",
   "payment.payment_has_already_been_processed_booking": "Le paiement de cette réservation a déjà été traité",

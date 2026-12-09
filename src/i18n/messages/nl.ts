@@ -728,6 +728,7 @@ export const nl: Record<MessageKey, string> = {
   "payment.payment_authorized_successfully": "Betaling geautoriseerd",
   "payment.payment_cannot_refunded_current_status": "De betaling kan in de huidige status niet worden terugbetaald",
   "payment.earlier_milestone_transfer_failed": "Betaling geïnd, maar de overboeking van een eerdere mijlpaal naar de vakman is mislukt. Probeer de overboeking opnieuw nadat het probleem is opgelost.",
+  "payment.platform_part_transfer_failed": "Het door het platform gefinancierde deel van de uitbetaling ({amount} {currency}) is mislukt{detail}. Vul het platformsaldo aan en probeer de overboeking opnieuw.",
   "payment.payment_captured_but_transfer_professional_failed": "Betaling geïnd, maar de overboeking naar de vakman is mislukt. Probeer de overboeking opnieuw nadat het probleem is opgelost.",
   "payment.payment_confirmation_received_awaiting_webhook": "Betalingsbevestiging ontvangen, wachten op webhook",
   "payment.payment_has_already_been_processed_booking": "De betaling voor deze boeking is al verwerkt",
