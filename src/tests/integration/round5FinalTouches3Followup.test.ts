@@ -235,7 +235,7 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     expect(stripeMocks.transferCreate.mock.calls[0][0].amount).toBe(15125);
   });
 
-  it('Point 5: the milestone refund maximum is the sum of the milestones that are not completed', async () => {
+  it('Point 5 / round 6 F: the milestone refund maximum is the sum of the PAID milestones, completed ones included', async () => {
     const id = await seedMilestoneBooking(
       [
         { status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_v0' },
@@ -244,33 +244,34 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
       ],
       { status: 'authorized', milestoneIndex: 0, stripePaymentIntentId: 'pi_v0', stripeChargeId: 'ch_v0' },
     );
+    await milestoneRow(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0', stripeChargeId: 'ch_v0' });
     const booking = await Booking.findById(id);
     // Before: the max was the last checkout's customer net (519.63 in ft3f-05).
-    // QA1 F3: the offer is cash incl. VAT, so 2 x 500 + 21 % = 1210.
-    expect(maxRefundOffer(booking)).toBe(1210);
+    // QA1 F3 made it 2 x 500 + 21 % = 1210 (the two milestones not completed,
+    // one of them unpaid). Round 6 F: only paid milestones are refundable,
+    // completed or not: the Voorschot's 500 + 21 % = 605 (Fixtract's 50 fee
+    // and its VAT stay).
+    expect(maxRefundOffer(booking)).toBe(605);
     await CancellationRequest.create({ booking: id, requestedBy: customerId, requestedRole: 'customer', status: 'pending', reason: 'Poor communication' });
 
     const tooHigh = response();
-    await professionalRespondToCancellation({ user: { _id: professionalId }, params: { bookingId: String(id) }, body: { decision: 'counter', amount: 1210.01 } } as any, tooHigh);
+    await professionalRespondToCancellation({ user: { _id: professionalId }, params: { bookingId: String(id) }, body: { decision: 'counter', amount: 605.01 } } as any, tooHigh);
     expect(tooHigh.statusCode).toBe(400);
-    expect(tooHigh.body.data.maxCounterOffer).toBe(1210);
+    expect(tooHigh.body.data.maxCounterOffer).toBe(605);
 
     const both = response();
-    await professionalRespondToCancellation({ user: { _id: professionalId }, params: { bookingId: String(id) }, body: { decision: 'counter', amount: 1210 } } as any, both);
+    await professionalRespondToCancellation({ user: { _id: professionalId }, params: { bookingId: String(id) }, body: { decision: 'counter', amount: 605 } } as any, both);
     expect(both.statusCode).toBe(200);
 
-    // Accepted: the completed (paid) Voorschot is never refunded and is paid
-    // out; the two open milestones are simply not charged anymore.
-    stripeMocks.intentRetrieve.mockResolvedValue({ id: 'pi_v0', latest_charge: 'ch_v0' });
-    stripeMocks.chargeRetrieve.mockResolvedValue(charge('ch_v0', 66550));
+    // Accepted: the completed, paid Voorschot is refunded on its charge.
+    stripeMocks.refundCreate.mockResolvedValue({ id: 're_v0', amount: 60500, status: 'succeeded', created: Math.floor(Date.now() / 1000) });
     const accepted = response();
     await customerRespondToCounterOffer({ user: { _id: customerId }, params: { bookingId: String(id) }, body: { decision: 'accept' } } as any, accepted);
     expect(accepted.statusCode).toBe(200);
-    expect(stripeMocks.refundCreate).not.toHaveBeenCalled();
+    expect(stripeMocks.refundCreate).toHaveBeenCalledTimes(1);
+    expect(stripeMocks.refundCreate.mock.calls[0][0]).toMatchObject({ payment_intent: 'pi_v0', amount: 60500 });
     const ended: any = await Booking.findById(id).lean();
-    expect(ended.status).toBe('cancelled');
-    await vi.waitFor(() => expect(stripeMocks.transferCreate).toHaveBeenCalledTimes(1));
-    expect(stripeMocks.transferCreate.mock.calls[0][0].amount).toBe(50000);
+    expect(ended).toMatchObject({ status: 'cancelled', payment: { status: 'partially_refunded', refundAmount: 605 } });
   });
 
   it('Point 5: a direct booking offer is capped at the professional share (excluding the Fixtract fee)', async () => {

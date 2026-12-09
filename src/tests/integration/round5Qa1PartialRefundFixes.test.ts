@@ -473,7 +473,7 @@ describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mo
     expect(stripeMocks.transferCreate.mock.calls[0][0]).toMatchObject({ amount: 50000, source_transaction: 'ch_d21' });
   });
 
-  it('F3: QA1 milestone example: max 847, accepting 847 refunds the paid Phase 1 (363) in full', async () => {
+  const seedQa1Milestones = async () => {
     stripeMocks.supplierVat = { rate: 21, reverseCharge: false };
     const id = await insertBooking({
       status: 'in_progress',
@@ -493,30 +493,41 @@ describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mo
       amount: 200, netAmount: 200, vatAmount: 42, vatRate: 21, totalWithVat: 242, platformCommission: 0, professionalPayout: 200, refunds: [] });
     await paymentRow(id, { milestoneIndex: 1, status: 'authorized', stripePaymentIntentId: 'pi_p1', stripeChargeId: 'ch_p1',
       amount: 300, netAmount: 300, vatAmount: 63, vatRate: 21, totalWithVat: 363, platformCommission: 0, professionalPayout: 300, refunds: [] });
-    charges.ch_v0 = stripeCharge('ch_v0', { amount: 24200 });
-    charges.ch_p1 = stripeCharge('ch_p1', { amount: 36300, refunded: 36300 });
     stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => ({ id: intentId, status: 'succeeded', latest_charge: intentId === 'pi_v0' ? 'ch_v0' : 'ch_p1' }));
+    return id;
+  };
 
-    // Phase 1 (300 + 21 % = 363) + Phase 2 (400 + 21 % = 484); before: 700 net.
-    expect(maxRefundOffer(await Booking.findById(id))).toBe(847);
-    const { counter, accepted } = await counterAndAccept(id, 847);
+  it('F3 / round 6 F: QA1 milestone example: max 605 (both paid milestones), accepting it refunds each on its own charge', async () => {
+    const id = await seedQa1Milestones();
+    charges.ch_v0 = stripeCharge('ch_v0', { amount: 24200, refunded: 24200 });
+    charges.ch_p1 = stripeCharge('ch_p1', { amount: 36300, refunded: 36300 });
+
+    // Voorschot (200 + 21 % = 242, completed) + Phase 1 (300 + 21 % = 363).
+    // QA1 F3 offered 847: Phase 1 + the unpaid Phase 2, never the completed
+    // Voorschot. Round 6 F: every paid milestone, never an unpaid one.
+    expect(maxRefundOffer(await Booking.findById(id))).toBe(605);
+    const { counter, accepted } = await counterAndAccept(id, 605);
     expect(counter.statusCode).toBe(200);
     expect(accepted.statusCode).toBe(200);
-    // Before: 300 of the 363 was refunded and the professional got the other 63.
-    expect(stripeMocks.refundCreate).toHaveBeenCalledTimes(1);
+    // The current checkout first, then the Voorschot on its own charge.
+    expect(stripeMocks.refundCreate).toHaveBeenCalledTimes(2);
     expect(stripeMocks.refundCreate.mock.calls[0][0]).toMatchObject({ payment_intent: 'pi_p1', amount: 36300 });
+    expect(stripeMocks.refundCreate.mock.calls[1][0]).toMatchObject({ payment_intent: 'pi_v0', amount: 24200,
+      metadata: { milestoneIndex: '0', operationKey: expect.stringMatching(/^refund-request-[a-f0-9]{24}-m0$/) } });
+    const request: any = await CancellationRequest.findOne({ booking: id }).lean();
+    expect(request).toMatchObject({ status: 'approved', refundAmount: 605 });
     await vi.waitFor(async () => {
       const stored: any = await Booking.findById(id).lean();
       expect(stored.payment.transferStatus).toBe('succeeded');
     });
     const stored: any = await Booking.findById(id).lean();
-    // The booking keeps the completed Voorschot: a partial refund of it.
     expect(stored).toMatchObject({ status: 'cancelled', payment: { status: 'partially_refunded', refundAmount: 363, transferAmount: 0 } });
-    // Only the completed Voorschot is paid out (200 + 21 % = 242), from its own charge.
-    expect(stripeMocks.transferCreate).toHaveBeenCalledTimes(1);
-    expect(stripeMocks.transferCreate.mock.calls[0][0]).toMatchObject({ amount: 24200, source_transaction: 'ch_v0' });
-    expect(stored.milestonePayments[0].payoutTransferId).toBe('tr_1');
-    expect(stored.milestonePayments[1].payoutTransferId).toBeUndefined();
+    expect(stored.milestonePayments[0]).toMatchObject({ refundedAmount: 242, refundedNetAmount: 200 });
+    const voorschotRow: any = await Payment.findOne({ booking: id, milestoneIndex: 0 }).lean();
+    expect(voorschotRow.status).toBe('refunded');
+    expect(voorschotRow.refunds).toEqual([expect.objectContaining({ amount: 242, netAmount: 200, vatAmount: 42, refundId: 're_2' })]);
+    // Nothing is left to pay out: both paid milestones went back.
+    expect(stripeMocks.transferCreate).not.toHaveBeenCalled();
 
     // Stripe then reports the Phase 1 charge as fully refunded. Staging
     // (BK-2026-000090): the webhook turned the booking into a full refund.
@@ -528,6 +539,57 @@ describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mo
     await handleWebhook({ headers: { 'stripe-signature': 'sig' }, body: Buffer.from('{}') } as any, hook);
     const afterHook: any = await Booking.findById(id).lean();
     expect(afterHook).toMatchObject({ status: 'cancelled', payment: { status: 'partially_refunded', refundAmount: 363 } });
+  });
+
+  it('round 6 F: a smaller offer takes the rest from the Voorschot, whose payout is net of its refund', async () => {
+    const id = await seedQa1Milestones();
+    charges.ch_v0 = stripeCharge('ch_v0', { amount: 24200, refunded: 3700 });
+    charges.ch_p1 = stripeCharge('ch_p1', { amount: 36300, refunded: 36300 });
+    const { accepted } = await counterAndAccept(id, 400);
+    expect(accepted.statusCode).toBe(200);
+    // 363 on Phase 1, the other 37 on the Voorschot.
+    expect(stripeMocks.refundCreate.mock.calls.map(([params]) => [params.payment_intent, params.amount])).toEqual([['pi_p1', 36300], ['pi_v0', 3700]]);
+    await vi.waitFor(() => expect(stripeMocks.transferCreate).toHaveBeenCalledTimes(1), { timeout: 10000 });
+    // Voorschot: 200 - 37 / 1.21 (30.58) = 169.42 + 21 % supplier VAT = 205.00.
+    expect(stripeMocks.transferCreate.mock.calls[0][0]).toMatchObject({ amount: 20500, source_transaction: 'ch_v0' });
+    await vi.waitFor(async () => {
+      const row: any = await Payment.findOne({ booking: id, milestoneIndex: 0 }).lean();
+      expect(row).toMatchObject({ status: 'partially_refunded', transferStatus: 'succeeded' });
+    }, { timeout: 10000 });
+  });
+
+  it('round 6 F: a retry after the earlier charge failed refunds it once and never the current checkout again', async () => {
+    const id = await seedQa1Milestones();
+    charges.ch_v0 = stripeCharge('ch_v0', { amount: 24200, refunded: 24200 });
+    charges.ch_p1 = stripeCharge('ch_p1', { amount: 36300, refunded: 36300 });
+    let calls = 0;
+    stripeMocks.refundCreate.mockImplementation(async (params: any) => {
+      calls += 1;
+      if (calls === 2) throw Object.assign(new Error('Stripe is down'), { type: 'StripeAPIError', statusCode: 500 });
+      return { id: `re_${calls}`, amount: params.amount, status: 'succeeded', created: Math.floor(Date.now() / 1000), metadata: params.metadata };
+    });
+    await CancellationRequest.create({ booking: id, requestedBy: customerId, requestedRole: 'customer', status: 'pending', reason: 'QA r5 change of plans' });
+    const failed = response();
+    await professionalRespondToCancellation({ user: { _id: professionalId }, params: { bookingId: String(id) }, body: { decision: 'approve' } } as any, failed).catch(() => undefined);
+    expect(stripeMocks.refundCreate).toHaveBeenCalledTimes(2);
+    let request: any = await CancellationRequest.findOne({ booking: id }).lean();
+    expect(request.status).not.toBe('approved');
+    expect(request.refundCashPlan).toEqual([{ index: 1, amount: 363, current: true }, { index: 0, amount: 242, current: false }]);
+    // Stripe holds the current checkout's refund under the request's key.
+    stripeMocks.refundList.mockImplementation(async (params: any) => ({
+      data: params?.payment_intent === 'pi_p1'
+        ? [{ id: 're_1', amount: 36300, status: 'succeeded', metadata: { operationKey: `refund-request-${request._id}` } }] : [],
+      has_more: false,
+    }));
+    await CancellationRequest.updateOne({ _id: request._id }, { $set: { status: 'pending' } });
+    const retried = response();
+    await professionalRespondToCancellation({ user: { _id: professionalId }, params: { bookingId: String(id) }, body: { decision: 'approve' } } as any, retried);
+    expect(retried.statusCode).toBe(200);
+    expect(retried.body.data.refundAmount).toBe(605);
+    // Phase 1 once, the Voorschot attempt that failed, then the Voorschot.
+    expect(stripeMocks.refundCreate.mock.calls.map(([params]) => params.payment_intent)).toEqual(['pi_p1', 'pi_v0', 'pi_v0']);
+    request = await CancellationRequest.findOne({ booking: id }).lean();
+    expect(request).toMatchObject({ status: 'approved', refundAmount: 605 });
   });
 
   it('F3: reverse charge (BK-150) is unchanged: max 375, refund 250, the professional keeps 125', async () => {
@@ -640,7 +702,7 @@ describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mo
     return res;
   };
 
-  it('CR5: Approve never refunds the cash of a completed milestone; the professional is paid for it', async () => {
+  it('CR5 / round 6 F: Approve refunds the paid milestone, completed or not; the unpaid one is simply not charged', async () => {
     const id = await milestoneBooking(
       [voorschot(), { title: 'Phase 1', amount: 300, order: 1, dueCondition: 'on_milestone_start', status: 'pending', workStatus: 'pending' }],
       { status: 'authorized', milestoneIndex: 0, stripePaymentIntentId: 'pi_v0', stripeChargeId: 'ch_v0',
@@ -651,40 +713,33 @@ describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mo
     stripeMocks.intentRetrieve.mockResolvedValue({ id: 'pi_v0', status: 'succeeded', latest_charge: 'ch_v0' });
     const res = await approve(id);
     expect(res.statusCode).toBe(200);
-    expect(res.body.data.refundAmount).toBe(0);
-    // Before: the Approve refunded the whole completed Voorschot charge (242).
-    expect(stripeMocks.refundCreate).not.toHaveBeenCalled();
-    // Wait for the whole background payout (its last write clears the flag).
-    await vi.waitFor(async () => {
-      const stored: any = await Booking.findById(id).lean();
-      expect(stored.payment.transferStatus).toBe('succeeded');
-      expect(stored.payment.milestonePayoutDue).toBeUndefined();
-    });
-    expect(stripeMocks.transferCreate.mock.calls[0][0]).toMatchObject({ amount: 20000, source_transaction: 'ch_v0' });
+    // CR5 refunded nothing here (a completed milestone was never refundable).
+    expect(res.body.data.refundAmount).toBe(242);
+    expect(stripeMocks.refundCreate.mock.calls[0][0]).toMatchObject({ payment_intent: 'pi_v0', amount: 24200 });
+    const stored: any = await Booking.findById(id).lean();
+    expect(stored).toMatchObject({ status: 'cancelled', payment: { status: 'refunded', refundAmount: 242 } });
+    expect(stripeMocks.transferCreate).not.toHaveBeenCalled();
   });
 
-  it('CR5: a cancellation with an unpaid later checkout cancels it and still pays the completed milestone', async () => {
+  it('CR5 / round 6 F: with an unpaid later checkout open, Approve cancels it and refunds the paid milestone on its own charge', async () => {
     const id = await milestoneBooking(
       [voorschot(), { title: 'Phase 1', amount: 300, order: 1, dueCondition: 'on_milestone_start', status: 'pending', workStatus: 'pending' }],
       { status: 'pending', milestoneIndex: 1, stripePaymentIntentId: 'pi_open',
         amount: 300, netAmount: 300, vatAmount: 63, vatRate: 21, totalWithVat: 363, professionalPayout: 300 },
     );
     await voorschotRow(id);
-    charges.ch_v0 = stripeCharge('ch_v0', { amount: 24200 });
+    charges.ch_v0 = stripeCharge('ch_v0', { amount: 24200, refunded: 24200 });
     stripeMocks.intentRetrieve.mockResolvedValue({ id: 'pi_v0', status: 'succeeded', latest_charge: 'ch_v0' });
     const res = await approve(id);
     expect(res.statusCode).toBe(200);
-    expect(stripeMocks.refundCreate).not.toHaveBeenCalled();
-    // Before: captureAndTransferPayment answered INVALID_STATUS (the current
-    // checkout is pending) and nothing retried it.
-    await vi.waitFor(async () => {
-      const stored: any = await Booking.findById(id).lean();
-      expect(stored.milestonePayments[0].payoutTransferId).toBe('tr_1');
-      expect(stored.payment.milestonePayoutDue).toBeUndefined();
-    });
-    expect(stripeMocks.intentCancel).toHaveBeenCalledWith('pi_open');
-    expect(stripeMocks.transferCreate).toHaveBeenCalledTimes(1);
-    expect(stripeMocks.transferCreate.mock.calls[0][0]).toMatchObject({ amount: 20000, source_transaction: 'ch_v0' });
+    expect(res.body.data.refundAmount).toBe(242);
+    expect(stripeMocks.refundCreate).toHaveBeenCalledTimes(1);
+    expect(stripeMocks.refundCreate.mock.calls[0][0]).toMatchObject({ payment_intent: 'pi_v0', amount: 24200 });
+    await vi.waitFor(() => expect(stripeMocks.intentCancel).toHaveBeenCalledWith('pi_open'));
+    const row: any = await Payment.findOne({ booking: id, milestoneIndex: 0 }).lean();
+    expect(row).toMatchObject({ status: 'refunded' });
+    // The Voorschot went back in full: nothing is paid out.
+    expect(stripeMocks.transferCreate).not.toHaveBeenCalled();
   });
 
   it('CR5: an ended milestone payout that failed is retried by the daily job after its backoff', async () => {

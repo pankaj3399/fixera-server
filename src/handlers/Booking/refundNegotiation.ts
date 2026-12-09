@@ -4,7 +4,14 @@ import mongoose from 'mongoose';
 import Booking from '../../models/booking';
 import User from '../../models/user';
 import CancellationRequest from '../../models/cancellationRequest';
-import { clampRefundReason, executeRefund, RefundError } from '../Stripe/payment';
+import { clampRefundReason, executeRefund, refundEarlierMilestoneCharge, RefundError } from '../Stripe/payment';
+import {
+  loadMilestoneRefundCharges,
+  milestoneRefundCharges,
+  planMilestoneRefund,
+  totalRefundable,
+  type MilestoneRefundCharge,
+} from '../../utils/milestoneRefunds';
 import { acquireRefundLease, releaseRefundLease } from '../../utils/refundLease';
 import { loadBasePaymentRows } from '../../utils/paymentRefundLedger';
 import { summarizeBaseRefunds } from '../../utils/paymentRefunds';
@@ -67,38 +74,24 @@ const refundableOnCurrentCharge = (payment: any, chargeRefunded?: number): numbe
   return roundOfferMoney(Math.max(0, total - refunded));
 };
 
-const currentMilestoneOpen = (booking: any): boolean => {
-  const payment = booking?.payment;
-  const index = payment?.milestoneIndex;
-  if (!payment || !Number.isInteger(index)) return false;
-  const milestone = booking.milestonePayments?.[index];
-  return Boolean(milestone && milestone.status === 'paid' && milestone.workStatus !== 'completed'
-    && ['authorized', 'completed', 'partially_refunded'].includes(String(payment.status)));
-};
-
 /**
- * Highest refund a professional may offer (Point 5 round 5, QA1 F3). The
- * offer is the CASH the customer gets back, incl. VAT, and covers only the
- * professional's share (the Fixtract fee and its VAT are never refunded):
- * - milestone booking: the professional share incl. VAT of every milestone
- *   that is not completed (completed milestones are non-refundable);
+ * Highest refund a professional may offer (Point 5 round 5, QA1 F3, round 6
+ * F). The offer is the CASH the customer gets back, incl. VAT, and covers
+ * only the professional's share (the Fixtract fee and its VAT are never
+ * refunded):
+ * - milestone booking: the professional share incl. VAT of every PAID
+ *   milestone, completed or not, each up to what is left of its own charge
+ *   (see utils/milestoneRefunds). Unpaid milestones are not refundable.
+ *   `charges` is the loaded list; without it an earlier milestone counts at
+ *   its plan amount;
  * - otherwise: the professional price plus its VAT, minus earlier refunds,
  *   and never more than is still refundable on the charge.
  * Under reverse charge (VAT 0) this is the professional price (BK-150: 375).
  */
-export const maxRefundOffer = (booking: any, chargeRefunded?: number): number => {
+export const maxRefundOffer = (booking: any, chargeRefunded?: number, charges?: MilestoneRefundCharge[]): number => {
   const payment = booking?.payment;
+  if (hasMilestones(booking)) return milestoneRefundableCash(booking, chargeRefunded, charges);
   const rate = customerVatRate(payment);
-  if (hasMilestones(booking)) {
-    const open = booking.milestonePayments
-      .map((milestone: any, index: number) => ({ milestone, index }))
-      .filter(({ milestone }: any) => milestone?.workStatus !== 'completed');
-    const total = open.reduce((sum: number, { milestone }: any) =>
-      sum + withCustomerVat(Number(milestone?.amount) || 0, rate), 0);
-    // A refund already made on the open, paid checkout is no longer on offer.
-    const refunded = currentMilestoneOpen(booking) ? Number(payment?.refundAmount) || 0 : 0;
-    return roundOfferMoney(Math.max(0, total - refunded));
-  }
   const share = Number(payment?.professionalPayout);
   const shareWithVat = Number.isFinite(share) && share > 0
     ? withCustomerVat(share, rate)
@@ -107,27 +100,17 @@ export const maxRefundOffer = (booking: any, chargeRefunded?: number): number =>
   return roundOfferMoney(Math.min(left, refundableOnCurrentCharge(payment, chargeRefunded)));
 };
 
-/**
- * Cash that can actually go back for a milestone booking (QA1 F3): the
- * professional share incl. VAT of the paid milestones that are not
- * completed, never more than is refundable on the current checkout's charge
- * (the only charge a refund can reach). Unpaid milestones are simply never
- * charged once the booking ends; completed milestones are never refunded.
- */
-export const milestoneRefundableCash = (booking: any, chargeRefunded?: number): number => {
-  if (!currentMilestoneOpen(booking)) return 0;
-  const payment = booking.payment;
-  const rate = customerVatRate(payment);
-  const paidOpen = booking.milestonePayments.reduce((sum: number, milestone: any, index: number) => {
-    if (milestone?.status !== 'paid' || milestone?.workStatus === 'completed') return sum;
-    // The current checkout's recorded professional share is authoritative.
-    const net = index === payment.milestoneIndex && Number(payment.professionalPayout) > 0
-      ? Number(payment.professionalPayout)
-      : Number(milestone?.amount) || 0;
-    return sum + withCustomerVat(net, rate);
-  }, 0);
-  const left = Math.max(0, paidOpen - (Number(payment.refundAmount) || 0));
-  return roundOfferMoney(Math.min(left, refundableOnCurrentCharge(payment, chargeRefunded)));
+/** Cash a refund request can return on a milestone booking (round 6 F: every paid milestone). */
+export const milestoneRefundableCash = (booking: any, chargeRefunded?: number, charges?: MilestoneRefundCharge[]): number =>
+  totalRefundable(charges || milestoneRefundCharges(booking, refundableOnCurrentCharge(booking?.payment, chargeRefunded),
+    Array.isArray(booking?.paymentDiscountLedger) ? booking.paymentDiscountLedger : undefined));
+
+/** The highest offer with each paid milestone read from its own recorded charge. */
+export const loadMaxRefundOffer = async (booking: any): Promise<number> => {
+  const chargeRefunded = await chargeRefundedTotal(booking);
+  if (!hasMilestones(booking)) return maxRefundOffer(booking, chargeRefunded);
+  const charges = await loadMilestoneRefundCharges(booking, refundableOnCurrentCharge(booking.payment, chargeRefunded));
+  return maxRefundOffer(booking, chargeRefunded, charges);
 };
 
 /** True when another milestone than the current checkout was paid (and not refunded). */
@@ -160,13 +143,12 @@ const finalizeRefund = async (
   // the booking stores at most 500 (see clampRefundReason).
   reason = clampRefundReason(reason) || 'Refund request approved';
   const operationKey = `refund-request-${String(request._id)}`;
-  // Point 5 round 5 / QA1 F3: the offer is cash incl. VAT. On a milestone
-  // booking it covers the milestones that are not completed; only the paid
-  // ones among them are refunded in cash (their professional share incl.
-  // VAT, so Fixtract keeps its fee); the unpaid ones are not charged anymore
-  // once the booking ends. Completed milestones are never refunded, also on
-  // an Approve (no amount): it refunds the current checkout only while its
-  // milestone is not completed, else nothing.
+  // Point 5 round 5 / QA1 F3 / round 6 F: the offer is cash incl. VAT. On a
+  // milestone booking it covers every PAID milestone, completed or not (its
+  // professional share incl. VAT, so Fixtract keeps its fee), each refunded
+  // on its own charge; unpaid milestones are not refundable and are simply
+  // not charged anymore once the booking ends. An Approve (no amount)
+  // refunds the full maximum.
   const milestoneBooking = hasMilestones(booking);
 
   const claimed = await CancellationRequest.findOneAndUpdate(
@@ -185,6 +167,7 @@ const finalizeRefund = async (
   // request again uses the same holder, and must keep its own lease.
   const releaseLease = () => releaseRefundLease(booking._id, leaseHolder);
   let cashAmount: number | undefined = amount;
+  let refundPlan: Array<{ index: number; amount: number; current: boolean }> = [];
   if (milestoneBooking) {
     // CodeRabbit round 5: a milestone completed while this refund runs must
     // not be refunded. The lease is taken on the booking before the amount is
@@ -202,18 +185,30 @@ const finalizeRefund = async (
       }
       booking = fresh;
       const chargeRefunded = await chargeRefundedTotal(booking);
-      cashAmount = amount !== undefined
-        ? roundOfferMoney(Math.min(Number(amount) || 0, milestoneRefundableCash(booking, chargeRefunded)))
-        : (currentMilestoneOpen(booking) ? refundableOnCurrentCharge(booking.payment, chargeRefunded) : 0);
+      const charges = await loadMilestoneRefundCharges(booking, refundableOnCurrentCharge(booking.payment, chargeRefunded));
+      const maximum = totalRefundable(charges);
+      cashAmount = amount !== undefined ? roundOfferMoney(Math.min(Number(amount) || 0, maximum)) : maximum;
+      refundPlan = planMilestoneRefund(charges, Number(cashAmount) || 0)
+        .map((part) => ({ index: part.index, amount: part.amount, current: part.isCurrent }));
       // A previous attempt of this request refunded on the provider and saved
-      // the booking, then failed to write its ledger row: the cap above is
-      // already reduced by that refund (possibly to 0). Replay the attempt's
-      // own amount so executeRefund reconciles the provider refund.
+      // the booking, then failed later: the caps above are already reduced by
+      // that refund (possibly to 0). Replay the attempt's own split so every
+      // charge reconciles its provider refund instead of being skipped.
       const priorAttempt = Number((claimed as any).refundCashAttempt);
-      if (booking.payment?.refundOperationKey === operationKey && priorAttempt > 0) {
+      const priorPlan: any[] = Array.isArray((claimed as any).refundCashPlan) ? (claimed as any).refundCashPlan : [];
+      const started = booking.payment?.refundOperationKey === operationKey
+        || (booking.milestonePayments || []).some((milestone: any, index: number) =>
+          (milestone?.refundOperationKeys || []).includes(`${operationKey}-m${index}`));
+      if (started && priorAttempt > 0) {
         cashAmount = priorAttempt;
+        if (priorPlan.length) {
+          refundPlan = priorPlan.map((part: any) => ({ index: Number(part.index), amount: Number(part.amount), current: Boolean(part.current) }));
+        } else {
+          // Before round 6 the whole attempt went to the current checkout.
+          refundPlan = [{ index: Number(booking.payment?.milestoneIndex), amount: priorAttempt, current: true }];
+        }
       } else if (Number(cashAmount) > 0) {
-        await CancellationRequest.updateOne({ _id: request._id }, { $set: { refundCashAttempt: cashAmount } });
+        await CancellationRequest.updateOne({ _id: request._id }, { $set: { refundCashAttempt: cashAmount, refundCashPlan: refundPlan } });
       }
     } catch (error) {
       await releaseLease();
@@ -228,18 +223,40 @@ const finalizeRefund = async (
   // No cash goes back: nothing moves at the provider, so the request and the
   // booking are committed together below (or not at all).
   const zeroCash = milestoneBooking && !(Number(cashAmount) > 0);
-  let result;
+  let result: { amount: number; refundId: string; refundSource: string };
+  // Cash refunded on the current checkout's charge.
+  let currentRefunded = 0;
   try {
-    // One provider operation per request: a retry after a failure that
-    // happened once Stripe had already refunded reconciles that refund
+    // One provider operation per request and charge: a retry after a failure
+    // that happened once Stripe had already refunded reconciles that refund
     // instead of issuing a second one.
-    result = zeroCash
-      ? { amount: 0, refundId: '', refundSource: 'platform' as const }
-      : await executeRefund(String(booking._id), {
-        amount: cashAmount, reason, actorId, operationKey,
-        ...(milestoneBooking ? { leaseHolder } : {}),
-        ...(keepPartial ? { keepPartial: true } : {}),
-      });
+    if (zeroCash) {
+      result = { amount: 0, refundId: '', refundSource: 'platform' };
+    } else if (!milestoneBooking) {
+      result = await executeRefund(String(booking._id), { amount: cashAmount, reason, actorId, operationKey });
+      currentRefunded = result.amount;
+    } else {
+      // Round 6 F: the current checkout first, then each earlier milestone
+      // on its own charge.
+      let refunded = 0;
+      let refundId = '';
+      const currentPart = refundPlan.find((part) => part.current);
+      if (currentPart && currentPart.amount > 0) {
+        const current = await executeRefund(String(booking._id), {
+          amount: currentPart.amount, reason, actorId, operationKey, leaseHolder,
+          ...(keepPartial || refundPlan.length > 1 ? { keepPartial: true } : {}),
+        });
+        currentRefunded = current.amount;
+        refunded += current.amount;
+        refundId = current.refundId;
+      }
+      for (const part of refundPlan.filter((candidate) => !candidate.current && candidate.amount > 0)) {
+        const earlier = await refundEarlierMilestoneCharge(String(booking._id), part.index, part.amount, { operationKey, reason, actorId });
+        refunded += earlier.amount;
+        refundId = refundId || earlier.refundId;
+      }
+      result = { amount: roundOfferMoney(refunded), refundId, refundSource: 'platform' };
+    }
   } catch (error: any) {
     await releaseLease();
     await releaseClaim();
@@ -290,7 +307,9 @@ const finalizeRefund = async (
   const partialRemainder = booking.payment?.status === 'partially_refunded'
     && (leavesBillableRemainder(booking.payment.totalWithVat ?? booking.payment.amount, booking.payment.refundAmount)
       || (milestoneBooking && keepPartial));
-  const endedMilestonePayout = !partialRemainder && milestoneBooking && !(result.amount > 0);
+  // Nothing went back on the current checkout: the paid milestones that are
+  // left are paid out (each net of its own refund).
+  const endedMilestonePayout = !partialRemainder && milestoneBooking && !(currentRefunded > 0);
   // Durable marker: the paid milestones stay owed until they are paid out
   // (retried by the daily job), also when the current checkout is unpaid.
   if (endedMilestonePayout && booking.payment) booking.payment.milestonePayoutDue = true;
@@ -409,7 +428,7 @@ export const listProfessionalRefundRequests = async (req: Request, res: Response
         // so the dashboard form validates the same maximum as the booking page.
         ? {
           ...request,
-          maxCounterOffer: maxRefundOffer(request.booking, await chargeRefundedTotal(request.booking)),
+          maxCounterOffer: await loadMaxRefundOffer(request.booking),
           booking: bookingForViewer(request.booking, 'professional'),
         }
         : request
@@ -447,7 +466,7 @@ export const getBookingCancellationRequest = async (req: Request, res: Response)
         request: request || null,
         // Only the professional makes the offer; the customer never sees the
         // professional's share.
-        ...(isProfessional ? { maxCounterOffer: maxRefundOffer(booking, await chargeRefundedTotal(booking)) } : {}),
+        ...(isProfessional ? { maxCounterOffer: await loadMaxRefundOffer(booking) } : {}),
       },
     });
   } catch (error: any) {
@@ -480,7 +499,7 @@ export const professionalRespondToCancellation = async (req: Request, res: Respo
       return res.status(400).json({ success: false, msg: 'No pending refund request awaiting your response' });
     }
 
-    const maxOffer = maxRefundOffer(booking, await chargeRefundedTotal(booking));
+    const maxOffer = await loadMaxRefundOffer(booking);
     request.professionalRespondedAt = new Date();
     request.professionalRespondedBy = new mongoose.Types.ObjectId(userId);
     request.professionalNote = typeof note === 'string' ? note.trim().slice(0, 1000) : undefined;

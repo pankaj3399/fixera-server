@@ -102,6 +102,14 @@ export interface IBookingMilestone extends IQuotationMilestone {
   /** Set when Stripe reversed (or failed) payoutTransferId; the payout is due again. */
   payoutReversedAt?: Date;
   payoutReversedTransferIds?: string[];
+  /**
+   * Round 6 F: cash refunded on this milestone's own charge by a refund
+   * request (its professional share incl. VAT), the net part of it, and the
+   * request operations already applied (a retry never refunds twice).
+   */
+  refundedAmount?: number;
+  refundedNetAmount?: number;
+  refundOperationKeys?: string[];
   stripeClientSecret?: string;
   startedAt?: Date;
   completedAt?: Date;
@@ -1192,6 +1200,9 @@ const BookingSchema = new Schema({
     payoutPendingSettled: { type: Number, min: 0 },
     payoutReversedAt: { type: Date },
     payoutReversedTransferIds: { type: [String], default: undefined },
+    refundedAmount: { type: Number, min: 0 },
+    refundedNetAmount: { type: Number, min: 0 },
+    refundOperationKeys: { type: [String], default: undefined },
     stripeClientSecret: { type: String },
     startedAt: { type: Date },
     completedAt: { type: Date },

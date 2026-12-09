@@ -1515,8 +1515,13 @@ const paidMilestonePayouts = async (booking: any): Promise<MilestonePayoutEntry[
       || ledger.find((candidate) => candidate.milestoneIndex === index);
     const row = rows.find((candidate) => intentId && candidate.stripePaymentIntentId === intentId)
       || rows.find((candidate) => candidate.milestoneIndex === index);
-    const net = Number(isCurrent ? booking.payment?.professionalPayout : (entry?.professionalPayout ?? row?.professionalPayout));
+    const recordedNet = Number(isCurrent ? booking.payment?.professionalPayout : (entry?.professionalPayout ?? row?.professionalPayout));
     const total = Number(isCurrent ? booking.payment?.totalWithVat : (entry?.totalWithVat ?? row?.totalWithVat));
+    // Round 6 F: a refund request refunded part of this earlier milestone's
+    // charge; its net part comes off the professional's payout.
+    const refundedNet = isCurrent ? 0 : Number(milestone.refundedNetAmount) || 0;
+    const net = roundPayoutMoney(recordedNet - refundedNet);
+    if (Number.isFinite(recordedNet) && recordedNet > 0 && refundedNet > 0 && net <= 0) return;
     if (!Number.isFinite(net) || net <= 0 || !Number.isFinite(total) || total <= 0) {
       console.error(`[PAYOUT] Booking ${booking._id} milestone ${index} has no recorded payout or charge; it is not paid out.`);
       return;
@@ -1669,17 +1674,22 @@ const transferEarlierMilestonePayout = async (
 const recordMilestonePayoutOnPaymentRow = async (booking: any, index: number, chargeId?: string) => {
   const milestone: any = booking.milestonePayments?.[index] || {};
   if (!milestone.payoutTransferId) return;
+  const transferFields = {
+    ...(chargeId ? { stripeChargeId: chargeId } : {}),
+    stripeTransferId: milestone.payoutTransferId,
+    transferStatus: 'succeeded',
+    transferAmount: milestone.payoutTransferAmount,
+    transferCurrency: milestone.payoutTransferCurrency,
+    transferredAt: milestone.payoutTransferredAt,
+  };
+  // A row a refund request partly refunded keeps that status (round 6 F).
   await Payment.updateOne(
-    { booking: booking._id, milestoneIndex: index, stripeTransferId: { $ne: milestone.payoutTransferId } },
-    { $set: {
-      status: 'completed',
-      ...(chargeId ? { stripeChargeId: chargeId } : {}),
-      stripeTransferId: milestone.payoutTransferId,
-      transferStatus: 'succeeded',
-      transferAmount: milestone.payoutTransferAmount,
-      transferCurrency: milestone.payoutTransferCurrency,
-      transferredAt: milestone.payoutTransferredAt,
-    } },
+    { booking: booking._id, milestoneIndex: index, stripeTransferId: { $ne: milestone.payoutTransferId }, status: { $nin: ['partially_refunded', 'refunded'] } },
+    { $set: { status: 'completed', ...transferFields } },
+  );
+  await Payment.updateOne(
+    { booking: booking._id, milestoneIndex: index, stripeTransferId: { $ne: milestone.payoutTransferId }, status: { $in: ['partially_refunded', 'refunded'] } },
+    { $set: transferFields },
   );
 };
 
@@ -2500,6 +2510,92 @@ export const executeRefund = async (bookingId: string, opts: ExecuteRefundOption
   } finally {
     if (!leaseHolder) await releaseRefundLease(bookingId, holder);
   }
+};
+
+/**
+ * Round 6 F: refund part of an earlier (not the current) milestone's own
+ * charge for a refund request. The caller holds the booking's refund lease.
+ * One provider refund per request and milestone: a fact recorded under the
+ * operation key, or a Stripe refund carrying it, is reused, never issued
+ * twice. The refund is recorded on the milestone's Payment row (the invoices
+ * and the overviews read it there) and on the milestone (the payout deducts
+ * its net part).
+ */
+export const refundEarlierMilestoneCharge = async (
+  bookingId: string,
+  index: number,
+  amount: number,
+  opts: { operationKey: string; reason?: string; actorId?: string | mongoose.Types.ObjectId | null },
+): Promise<{ refundId: string; amount: number }> => {
+  const roundMoneyLocal = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
+  const booking: any = await Booking.findById(bookingId).lean();
+  const milestone: any = booking?.milestonePayments?.[index];
+  const intentId = String(milestone?.paidStripePaymentIntentId || milestone?.stripePaymentIntentId || '');
+  if (!booking || milestone?.status !== 'paid' || !intentId) {
+    throw new RefundError('NO_PAYMENT', 'No payment to refund');
+  }
+  const row: any = await Payment.findOne({ booking: booking._id, milestoneIndex: index, stripePaymentIntentId: intentId }).lean();
+  if (!row) throw new RefundError('NO_PAYMENT', 'No payment to refund');
+  const key = `${opts.operationKey}-m${index}`;
+  const recorded = (row.refunds || []).find((refund: any) => refund.operationKey === key
+    && !['failed', 'canceled'].includes(String(refund.status)));
+  if (recorded) return { refundId: String(recorded.refundId || ''), amount: Number(recorded.amount) || 0 };
+
+  const currency = String(row.currency || booking.payment?.currency || 'EUR');
+  let refund: Stripe.Refund | undefined;
+  let after: string | undefined;
+  do {
+    const page = await stripe.refunds.list({ payment_intent: intentId, limit: 100, ...(after ? { starting_after: after } : {}) }).catch(() => {
+      throw new RefundError('REFUND_RECONCILIATION_REQUIRED', 'Refund history is unavailable; retry reconciliation before issuing the refund', 503);
+    });
+    refund = page.data.find((candidate) => candidate.metadata?.operationKey === key
+      && !['failed', 'canceled'].includes(String(candidate.status)));
+    if (refund || !page.has_more) break;
+    after = page.data[page.data.length - 1]?.id;
+  } while (after);
+  if (!refund) {
+    const cents = convertToStripeAmount(amount, currency);
+    refund = await createProviderRefund({
+      payment_intent: intentId,
+      amount: cents,
+      metadata: { bookingId: String(booking._id), refundKind: 'booking', milestoneIndex: String(index), operationKey: key },
+    }, {
+      idempotencyKey: generateIdempotencyKey({ bookingId: String(booking._id), operation: 'refund', version: `${key}-${cents}` }),
+    });
+  }
+  const refunded = convertFromStripeAmount(refund.amount, currency);
+  // The charge's own net/VAT split (the share refunded is VAT-inclusive).
+  const net = Number(row.netAmount);
+  const vat = Number(row.vatAmount);
+  const netAmount = Number.isFinite(net) && Number.isFinite(vat) && net + vat > 0
+    ? roundMoneyLocal(refunded * net / (net + vat)) : refunded;
+  const vatAmount = roundMoneyLocal(refunded - netAmount);
+  const refundedAt = typeof refund.created === 'number' ? new Date(refund.created * 1000) : new Date();
+  const actor = opts.actorId && mongoose.Types.ObjectId.isValid(String(opts.actorId))
+    ? new mongoose.Types.ObjectId(String(opts.actorId)) : undefined;
+  const priorCash = (row.refunds || [])
+    .filter((fact: any) => fact.kind !== 'extra_cost' && !['failed', 'canceled'].includes(String(fact.status)))
+    .reduce((sum: number, fact: any) => sum + (Number(fact.amount) || 0), 0);
+  const fullyRefunded = roundMoneyLocal(priorCash + refunded) >= roundMoneyLocal(Number(row.totalWithVat) || 0) - 0.005;
+  await Payment.updateOne(
+    { _id: row._id, 'refunds.operationKey': { $ne: key } },
+    {
+      $push: { refunds: {
+        amount: refunded, reason: clampRefundReason(opts.reason), refundId: refund.id, operationKey: key, refundedAt,
+        source: 'platform', netAmount, vatAmount, ...(Number.isFinite(Number(row.vatRate)) ? { vatRate: Number(row.vatRate) } : {}),
+        kind: 'booking', status: refund.status || 'succeeded', ...(actor ? { refundedBy: actor } : {}),
+      } },
+      $set: { status: fullyRefunded ? 'refunded' : 'partially_refunded', refundedAt },
+    },
+  );
+  await Booking.updateOne(
+    { _id: booking._id, [`milestonePayments.${index}.refundOperationKeys`]: { $ne: key } },
+    {
+      $inc: { [`milestonePayments.${index}.refundedAmount`]: refunded, [`milestonePayments.${index}.refundedNetAmount`]: netAmount },
+      $push: { [`milestonePayments.${index}.refundOperationKeys`]: key },
+    },
+  );
+  return { refundId: refund.id, amount: refunded };
 };
 
 const executeRefundLocked = async (
