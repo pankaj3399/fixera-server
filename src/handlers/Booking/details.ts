@@ -97,7 +97,8 @@ export const buildDetailsForBookingDocument = async (params: {
     // Charge per paid milestone for every viewer (no discount detail): the
     // Payment row of an earlier milestone is overwritten by the next one (F1-6).
     __milestoneCharges: ((discountHistory as any)?.paymentDiscountLedger || [])
-      .filter((entry: any) => typeof entry?.milestoneIndex === 'number')
+      // Round 6 E: an untagged legacy entry is matched by its intent.
+      .filter((entry: any) => typeof entry?.milestoneIndex === 'number' || typeof entry?.paymentIntentId === 'string')
       .map((entry: any) => ({
         milestoneIndex: entry.milestoneIndex,
         paymentIntentId: entry.paymentIntentId,

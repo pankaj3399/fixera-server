@@ -28,6 +28,7 @@ const stripeMocks = vi.hoisted(() => ({
   intentCreate: vi.fn(),
   intentRetrieve: vi.fn(),
   intentCancel: vi.fn(),
+  intentSearch: vi.fn(),
   chargeRetrieve: vi.fn(),
   balanceRetrieve: vi.fn(),
   transferCreate: vi.fn(),
@@ -37,7 +38,7 @@ const stripeMocks = vi.hoisted(() => ({
 
 vi.mock('../../services/stripe', () => ({
   stripe: {
-    paymentIntents: { create: stripeMocks.intentCreate, retrieve: stripeMocks.intentRetrieve, cancel: stripeMocks.intentCancel, update: vi.fn() },
+    paymentIntents: { create: stripeMocks.intentCreate, retrieve: stripeMocks.intentRetrieve, cancel: stripeMocks.intentCancel, update: vi.fn(), search: stripeMocks.intentSearch },
     charges: { retrieve: stripeMocks.chargeRetrieve },
     balanceTransactions: { retrieve: stripeMocks.balanceRetrieve },
     transfers: { create: stripeMocks.transferCreate, createReversal: vi.fn() },
@@ -184,6 +185,7 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
       return { id, client_secret: `${id}_secret`, status: 'requires_payment_method' };
     });
     stripeMocks.intentCancel.mockImplementation(async (id: string) => ({ id, status: 'canceled' }));
+    stripeMocks.intentSearch.mockResolvedValue({ data: [] });
   });
 
   // ── C: a milestone refund lands on the refunded charge's row ───────────────
@@ -280,5 +282,131 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     expect(amounts).toEqual([7500, 20000, 20000]);
     stored = await Booking.findById(id).lean();
     expect(stored.payment).toMatchObject({ transferStatus: 'succeeded', stripeTransferId: 'tr_3', balanceTopUpAmount: 7500 });
+  });
+  // ── E: "Recheck payment" on BK-2026-000152 ─────────────────────────────────
+  const stripeIntents = (bookingId: Types.ObjectId, list: Array<Record<string, any>>) => {
+    const byId = new Map(list.map((intent) => [intent.id, {
+      amount: 66550, currency: 'eur', latest_charge: `ch_${intent.id}`, ...intent,
+      metadata: { bookingId: String(bookingId), ...(intent.metadata || {}) },
+    }]));
+    stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => {
+      const intent = byId.get(intentId);
+      if (!intent) throw Object.assign(new Error('No such payment_intent'), { code: 'resource_missing', statusCode: 404 });
+      return { ...intent };
+    });
+    return byId;
+  };
+  const firstMilestonePaid = { status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_v0', stripePaymentIntentId: 'pi_v0' };
+  const currentIsFirst = { status: 'authorized', milestoneIndex: 0, stripePaymentIntentId: 'pi_v0' };
+  const firstLedgerEntry = { paymentIntentId: 'pi_v0', milestoneIndex: 0, netAmount: 550, vatAmount: 115.5, totalWithVat: 665.5, professionalPayout: 500, recordedAt: new Date() };
+
+  it('E: a ledger entry of the paid charge under another intent than the milestone holds is recorded (was skipped silently)', async () => {
+    const id = await seedMilestoneBooking([
+      firstMilestonePaid,
+      { status: 'paid', workStatus: 'in_progress', paidAt: new Date(), stripePaymentIntentId: 'pi_new' },
+      {},
+    ], currentIsFirst);
+    await milestoneRow(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await milestoneRow(id, 1, { status: 'pending', stripePaymentIntentId: 'pi_new' });
+    await Booking.updateOne({ _id: id }, { $push: { paymentDiscountLedger: { $each: [firstLedgerEntry,
+      { ...firstLedgerEntry, paymentIntentId: 'pi_paid', milestoneIndex: 1 }] } } } as any);
+    stripeIntents(id, [
+      { id: 'pi_v0', status: 'succeeded', metadata: { milestoneIndex: '0' } },
+      { id: 'pi_paid', status: 'succeeded', metadata: { milestoneIndex: '1' } },
+      { id: 'pi_new', status: 'requires_payment_method', metadata: { milestoneIndex: '1' } },
+    ]);
+    // Before: { recorded: [], reopened: [], unresolved: [] } while the booking kept showing "verifying".
+    expect(await reconcileMilestonePayments(String(id))).toMatchObject({ recorded: [1], reopened: [], unresolved: [] });
+    expect(await Payment.findOne({ booking: id, milestoneIndex: 1 }).lean()).toMatchObject({ status: 'authorized', stripePaymentIntentId: 'pi_paid', stripeChargeId: 'ch_pi_paid' });
+    const stored: any = await Booking.findById(id).lean();
+    expect(stored.milestonePayments[1]).toMatchObject({ status: 'paid', paidStripePaymentIntentId: 'pi_paid' });
+    expect(await reconcileMilestonePayments(String(id))).toMatchObject({ recorded: [], reopened: [], unresolved: [] });
+  });
+
+  it('E: a legacy ledger entry without its milestone is tagged from the paid intent (was "unresolved")', async () => {
+    const id = await seedMilestoneBooking([
+      firstMilestonePaid,
+      { status: 'paid', workStatus: 'in_progress', paidAt: new Date(), paidStripePaymentIntentId: 'pi_legacy', stripePaymentIntentId: 'pi_legacy' },
+      {},
+    ], currentIsFirst);
+    // Milestone 1 lost its row (rows used to be upserted per booking).
+    await milestoneRow(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    const { milestoneIndex: _unused, ...untagged } = { ...firstLedgerEntry, paymentIntentId: 'pi_legacy' };
+    await Booking.updateOne({ _id: id }, { $push: { paymentDiscountLedger: { $each: [firstLedgerEntry, untagged] } } } as any);
+    stripeIntents(id, [
+      { id: 'pi_v0', status: 'succeeded', metadata: { milestoneIndex: '0' } },
+      { id: 'pi_legacy', status: 'succeeded' },
+    ]);
+    expect(await unrecordedPaidMilestones(String(id))).toEqual([1]);
+    expect(await reconcileMilestonePayments(String(id))).toMatchObject({ recorded: [1], reopened: [], unresolved: [] });
+    expect(await unrecordedPaidMilestones(String(id))).toEqual([]);
+    const stored: any = await Booking.findById(id).select('+paymentDiscountLedger').lean();
+    expect(stored.paymentDiscountLedger.map((entry: any) => [entry.paymentIntentId, entry.milestoneIndex])).toEqual([['pi_v0', 0], ['pi_legacy', 1]]);
+    expect(stripeMocks.intentCancel).not.toHaveBeenCalled();
+  });
+
+  it('E: an untagged entry whose amount Stripe does not confirm stays unrecorded', async () => {
+    const id = await seedMilestoneBooking([
+      firstMilestonePaid,
+      { status: 'paid', workStatus: 'in_progress', paidAt: new Date(), paidStripePaymentIntentId: 'pi_legacy', stripePaymentIntentId: 'pi_legacy' },
+      {},
+    ], currentIsFirst);
+    await milestoneRow(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    const { milestoneIndex: _unused, ...untagged } = { ...firstLedgerEntry, paymentIntentId: 'pi_legacy' };
+    await Booking.updateOne({ _id: id }, { $push: { paymentDiscountLedger: { $each: [firstLedgerEntry, untagged] } } } as any);
+    stripeIntents(id, [{ id: 'pi_v0', status: 'succeeded' }, { id: 'pi_legacy', status: 'succeeded', amount: 12100 }]);
+    expect(await reconcileMilestonePayments(String(id))).toMatchObject({ recorded: [], unresolved: [1] });
+    expect(await unrecordedPaidMilestones(String(id))).toEqual([1]);
+  });
+
+  it.each([
+    ['only Stripe lists it (no webhook, no operator item)', 'search'],
+    ['only its unsettled row holds it (search unavailable)', 'row'],
+  ])('E: a paid checkout that %s is recorded instead of reopening the milestone for a second charge', async (_label, source) => {
+    const id = await seedMilestoneBooking([
+      firstMilestonePaid,
+      { status: 'paid', workStatus: 'in_progress', paidAt: new Date(), stripePaymentIntentId: 'pi_unpaid' },
+      {},
+    ], currentIsFirst);
+    await milestoneRow(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await milestoneRow(id, 1, { status: 'pending', stripePaymentIntentId: source === 'row' ? 'pi_paid' : 'pi_unpaid',
+      discount: { originalAmount: 550, totalDiscount: 0 } });
+    await Booking.updateOne({ _id: id }, { $push: { paymentDiscountLedger: firstLedgerEntry } } as any);
+    const byId = stripeIntents(id, [
+      { id: 'pi_v0', status: 'succeeded', metadata: { milestoneIndex: '0' } },
+      { id: 'pi_paid', status: 'succeeded', metadata: { milestoneIndex: '1' } },
+      { id: 'pi_unpaid', status: 'requires_payment_method', metadata: { milestoneIndex: '1' } },
+    ]);
+    if (source === 'search') {
+      stripeMocks.intentSearch.mockResolvedValue({ data: [byId.get('pi_v0'), byId.get('pi_paid')] });
+    } else {
+      stripeMocks.intentSearch.mockRejectedValue(Object.assign(new Error('search is not available'), { statusCode: 400 }));
+    }
+    // Before: the milestone was reopened and the customer asked to pay again.
+    expect(await reconcileMilestonePayments(String(id))).toMatchObject({ recorded: [1], reopened: [], unresolved: [] });
+    expect(stripeMocks.intentCancel).not.toHaveBeenCalled();
+    const stored: any = await Booking.findById(id).select('+paymentDiscountLedger').lean();
+    expect(stored.milestonePayments[1]).toMatchObject({ status: 'paid', paidStripePaymentIntentId: 'pi_paid' });
+    expect(stored.paymentDiscountLedger.map((entry: any) => [entry.paymentIntentId, entry.milestoneIndex])).toEqual([['pi_v0', 0], ['pi_paid', 1]]);
+    expect(await Payment.findOne({ booking: id, milestoneIndex: 1 }).lean()).toMatchObject({ status: 'authorized', stripePaymentIntentId: 'pi_paid' });
+  });
+
+  it('E: an extra-cost charge Stripe lists for the booking is never taken for a milestone', async () => {
+    const id = await seedMilestoneBooking([
+      firstMilestonePaid,
+      { status: 'paid', workStatus: 'in_progress', paidAt: new Date(), stripePaymentIntentId: 'pi_unpaid' },
+      {},
+    ], currentIsFirst);
+    await milestoneRow(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await milestoneRow(id, 1, { status: 'pending', stripePaymentIntentId: 'pi_unpaid', discount: { originalAmount: 550, totalDiscount: 0 } });
+    await Booking.updateOne({ _id: id }, { $push: { paymentDiscountLedger: firstLedgerEntry } } as any);
+    const byId = stripeIntents(id, [
+      { id: 'pi_v0', status: 'succeeded', metadata: { milestoneIndex: '0' } },
+      { id: 'pi_extra', status: 'succeeded', metadata: { type: 'extra_cost' } },
+      { id: 'pi_unpaid', status: 'requires_payment_method', metadata: { milestoneIndex: '1' } },
+    ]);
+    stripeMocks.intentSearch.mockResolvedValue({ data: [byId.get('pi_extra')] });
+    // The legacy rule would match an untagged charge of the same amount.
+    expect(await reconcileMilestonePayments(String(id))).toMatchObject({ recorded: [], reopened: [1] });
   });
 });

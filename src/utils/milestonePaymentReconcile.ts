@@ -364,6 +364,26 @@ const recordMilestoneCharge = async (bookingId: any, index: number, intent: Stri
   return true;
 };
 
+/**
+ * Round 6 E: succeeded intents Stripe tags with this booking. A paid
+ * checkout whose webhook never arrived (and whose booking was then pointed at
+ * a new checkout) left no reconciliation item, so the item list alone never
+ * found it (BK-2026-000152). Search can be unavailable (account region, API
+ * version) or lag about a minute behind; the recheck then works from the
+ * other sources.
+ */
+const searchSucceededIntents = async (bookingId: string): Promise<StripeIntent[]> => {
+  const api: any = stripe.paymentIntents;
+  if (typeof api?.search !== 'function' || !mongoose.Types.ObjectId.isValid(bookingId)) return [];
+  try {
+    const result: any = await api.search({ query: `metadata['bookingId']:'${bookingId}' AND status:'succeeded'`, limit: 100 });
+    return Array.isArray(result?.data) ? result.data : [];
+  } catch (error: any) {
+    console.warn(`[RECONCILE] Booking ${bookingId}: PaymentIntent search failed:`, error?.message || error);
+    return [];
+  }
+};
+
 /** Succeeded intents of this booking that Stripe holds but no milestone records. */
 const unappliedSucceededIntents = async (booking: any, rows: any[]): Promise<StripeIntent[]> => {
   const items: any[] = await StripeEvent.find({
@@ -379,12 +399,26 @@ const unappliedSucceededIntents = async (booking: any, rows: any[]): Promise<Str
       .map((milestone: any) => str(milestone.paidStripePaymentIntentId)),
   ].filter(Boolean));
   const intents: StripeIntent[] = [];
-  for (const item of items) {
-    const intentId = str(item.reconciliation?.paymentIntentId);
-    if (!intentId || applied.has(intentId)) continue;
-    const intent = await retrieveIntent(intentId);
-    if (intent?.status === 'succeeded' && intent.metadata?.bookingId === String(booking._id)) intents.push(intent);
+  const seen = new Set<string>();
+  const keep = (intent: StripeIntent | null) => {
+    if (!intent || seen.has(intent.id) || applied.has(intent.id)) return;
+    if (intent.status !== 'succeeded' || intent.metadata?.bookingId !== String(booking._id)) return;
+    // An extra-cost charge is never a milestone or booking checkout.
+    if (intent.metadata?.type === 'extra_cost' || intent.id === str(booking.payment?.extraCostStripePaymentIntentId)) return;
+    seen.add(intent.id);
+    intents.push(intent);
+  };
+  // Operator items, then unsettled rows (a row keeps the intent of the
+  // checkout that created it), then Stripe's own list for this booking.
+  const candidateIds = [
+    ...items.map((item) => str(item.reconciliation?.paymentIntentId)),
+    ...rows.filter((row) => UNSETTLED_ROW_STATUSES.includes(String(row.status))).map((row) => str(row.stripePaymentIntentId)),
+  ];
+  for (const intentId of candidateIds) {
+    if (!intentId || seen.has(intentId) || applied.has(intentId)) continue;
+    keep(await retrieveIntent(intentId));
   }
+  for (const intent of await searchSucceededIntents(String(booking._id))) keep(intent);
   return intents;
 };
 
@@ -471,6 +505,32 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
     const milestone = milestones[index];
     if (milestone?.status !== 'paid') continue;
     const ownIntentId = str(milestone.paidStripePaymentIntentId) || str(milestone.stripePaymentIntentId);
+    const ledgerEntries: any[] = Array.isArray(booking.paymentDiscountLedger) ? booking.paymentDiscountLedger : [];
+    // Round 6 E (BK-2026-000152): a checkout from before ledger entries
+    // carried their milestone wrote an entry for this milestone's paid intent
+    // without the index, so nothing counted it as this milestone's charge.
+    // Tag it (Stripe confirms the intent and its amount) so every reader finds it.
+    if (ownIntentId && !milestoneChargeRecorded(booking, rows, index)) {
+      const untagged = ledgerEntries.find((entry) => str(entry?.paymentIntentId) === ownIntentId
+        && !Number.isInteger(entry?.milestoneIndex) && Number(entry?.totalWithVat) > 0);
+      const paid = untagged ? await retrieveIntent(ownIntentId) : null;
+      if (untagged && belongsHere(paid, index) && Math.abs(intentAmount(paid) - Number(untagged.totalWithVat)) < 0.01) {
+        const tagged = await Booking.updateOne(
+          { _id: booking._id, 'paymentDiscountLedger.milestoneIndex': { $ne: index } },
+          { $set: { 'paymentDiscountLedger.$[entry].milestoneIndex': index } },
+          { arrayFilters: [{ 'entry.paymentIntentId': ownIntentId, 'entry.milestoneIndex': null }] },
+        );
+        if (tagged.modifiedCount === 1) {
+          untagged.milestoneIndex = index;
+          const row = rows.find((candidate) => Number(candidate.milestoneIndex) === index);
+          // An unsettled row of this charge is settled just below.
+          if (!row || !UNSETTLED_ROW_STATUSES.includes(String(row.status))) {
+            outcome.recorded.push(index);
+            continue;
+          }
+        }
+      }
+    }
     if (milestoneChargeRecorded(booking, rows, index)) {
       // The Payment row may have been settled with another (adopted) intent
       // while the booking write that followed failed: finish that repair
@@ -481,7 +541,6 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
       // held the replaced intent and the webhook arrived after the next
       // checkout (so it skipped this intent). Settle that row from Stripe,
       // only while it is still the unsettled row this run read.
-      const ledgerEntries: any[] = Array.isArray(booking.paymentDiscountLedger) ? booking.paymentDiscountLedger : [];
       if (row && ownIntentId && UNSETTLED_ROW_STATUSES.includes(String(row.status))
         && ledgerEntries.some((entry) => str(entry?.paymentIntentId) === ownIntentId)) {
         const paid = await retrieveIntent(ownIntentId);
@@ -498,6 +557,18 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
         }
         // A row that stays unsettled is reported, never silently skipped.
         outcome[settled ? 'recorded' : 'unresolved'].push(index);
+        continue;
+      }
+      // Round 6 E: the ledger records this milestone's charge under another
+      // intent than the milestone holds (the milestone was pointed at a new
+      // checkout after it was paid) and the row stayed unsettled. Before, the
+      // recheck skipped it silently while the booking kept showing the
+      // milestone as "verifying". Record that intent, as Stripe confirms it.
+      const ledgerIntentId = str(ledgerEntries.filter((entry) => Number(entry?.milestoneIndex) === index).pop()?.paymentIntentId);
+      if (row && ledgerIntentId && ledgerIntentId !== ownIntentId && UNSETTLED_ROW_STATUSES.includes(String(row.status))) {
+        const paid = await retrieveIntent(ledgerIntentId);
+        const recorded = belongsHere(paid, index) && await recordMilestoneCharge(booking._id, index, paid);
+        outcome[recorded ? 'recorded' : 'unresolved'].push(index);
         continue;
       }
       // CodeRabbit round 5: the row was settled but the ledger write after it
