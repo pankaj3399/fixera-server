@@ -2633,6 +2633,14 @@ export const refundEarlierMilestoneCharge = async (
     .filter((fact: any) => fact.kind !== 'extra_cost' && !['failed', 'canceled'].includes(String(fact.status)))
     .reduce((sum: number, fact: any) => sum + (Number(fact.amount) || 0), 0);
   const fullyRefunded = roundMoneyLocal(priorCash + refunded) >= roundMoneyLocal(Number(row.totalWithVat) || 0) - 0.005;
+  // The milestone's current payout (booking details read it), on the same
+  // basis as professionalPayout: the share minus every refund's net part.
+  const priorNet = (row.refunds || [])
+    .filter((fact: any) => fact.kind !== 'extra_cost' && !['failed', 'canceled'].includes(String(fact.status)))
+    .reduce((sum: number, fact: any) => sum + (Number(fact.netAmount) || 0), 0);
+  const share = Number(row.professionalPayout);
+  const payoutAfterRefund = fullyRefunded ? 0
+    : Number.isFinite(share) ? roundMoneyLocal(Math.max(0, share - priorNet - netAmount)) : undefined;
   await Payment.updateOne(
     { _id: row._id, 'refunds.operationKey': { $ne: key } },
     {
@@ -2641,7 +2649,8 @@ export const refundEarlierMilestoneCharge = async (
         source: 'platform', netAmount, vatAmount, ...(Number.isFinite(Number(row.vatRate)) ? { vatRate: Number(row.vatRate) } : {}),
         kind: 'booking', status: refund.status || 'succeeded', ...(actor ? { refundedBy: actor } : {}),
       } },
-      $set: { status: fullyRefunded ? 'refunded' : 'partially_refunded', refundedAt },
+      $set: { status: fullyRefunded ? 'refunded' : 'partially_refunded', refundedAt,
+        ...(payoutAfterRefund !== undefined ? { professionalPayoutAfterRefund: payoutAfterRefund } : {}) },
     },
   );
   await Booking.updateOne(

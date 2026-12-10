@@ -527,7 +527,7 @@ describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mo
     expect(stored).toMatchObject({ status: 'cancelled', payment: { status: 'partially_refunded', refundAmount: 363, transferAmount: 0 } });
     expect(stored.milestonePayments[0]).toMatchObject({ refundedAmount: 242, refundedNetAmount: 200 });
     const voorschotRow: any = await Payment.findOne({ booking: id, milestoneIndex: 0 }).lean();
-    expect(voorschotRow.status).toBe('refunded');
+    expect(voorschotRow).toMatchObject({ status: 'refunded', professionalPayoutAfterRefund: 0 });
     expect(voorschotRow.refunds).toEqual([expect.objectContaining({ amount: 242, netAmount: 200, vatAmount: 42, refundId: 're_2' })]);
     // Nothing is left to pay out: both paid milestones went back.
     expect(stripeMocks.transferCreate).not.toHaveBeenCalled();
@@ -557,7 +557,8 @@ describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mo
     expect(stripeMocks.transferCreate.mock.calls[0][0]).toMatchObject({ amount: 20500, source_transaction: 'ch_v0' });
     await vi.waitFor(async () => {
       const row: any = await Payment.findOne({ booking: id, milestoneIndex: 0 }).lean();
-      expect(row).toMatchObject({ status: 'partially_refunded', transferStatus: 'succeeded' });
+      // Its current payout (booking details): 200 - 30.58 = 169.42.
+      expect(row).toMatchObject({ status: 'partially_refunded', transferStatus: 'succeeded', professionalPayoutAfterRefund: 169.42 });
     }, { timeout: 10000 });
   });
 
