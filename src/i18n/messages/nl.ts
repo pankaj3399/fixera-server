@@ -1313,6 +1313,8 @@ export const nl: Record<MessageKey, string> = {
   "notification.one_project_suspended": "Een van je projecten is opgeschort.",
   "notification.new_quotation_request": "Nieuwe offerteaanvraag",
   "notification.name_sent_quotation_request": "{customerName} heeft je een nieuwe offerteaanvraag gestuurd.",
+  "notification.name_sent_quotation_request_with_intake": "{customerName} heeft je een nieuwe offerteaanvraag gestuurd. Intakegesprek: {intakeTime}.",
+  "notification.received_quotation_request_with_intake": "Je hebt een nieuwe offerteaanvraag ontvangen. Intakegesprek: {intakeTime}.",
   "notification.you_received_quotation_request": "Je hebt een nieuwe offerteaanvraag ontvangen.",
   "notification.reminder_respond_request": "Herinnering: reageer op de aanvraag",
   "notification.request_waiting_accept_reject": "Een offerteaanvraag wacht nog tot je ze aanvaardt of weigert.",

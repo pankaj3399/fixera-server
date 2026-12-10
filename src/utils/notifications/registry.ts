@@ -977,9 +977,13 @@ export const NOTIFICATION_REGISTRY: Record<string, EventDef> = {
     'professional',
     (ctx) => ({
       title: 'New quotation request',
-      body: ctx.customerName
-        ? `${ctx.customerName} sent you a new quotation request.`
-        : 'You received a new quotation request.',
+      body: ctx.intakeTime
+        ? ctx.customerName
+          ? `${ctx.customerName} sent you a new quotation request. Intake meeting: ${ctx.intakeTime}.`
+          : `You received a new quotation request. Intake meeting: ${ctx.intakeTime}.`
+        : ctx.customerName
+          ? `${ctx.customerName} sent you a new quotation request.`
+          : 'You received a new quotation request.',
       clickUrl: frontend(`/bookings/${ctx.bookingId || ''}`),
       sendEmail: async ({ email, name }) =>
         sendRfqReceivedEmail(
@@ -988,6 +992,7 @@ export const NOTIFICATION_REGISTRY: Record<string, EventDef> = {
           String(ctx.customerName || 'a customer'),
           String(ctx.projectTitle || ctx.serviceType || 'your service'),
           String(ctx.bookingId || ''),
+          typeof ctx.intakeTime === 'string' ? ctx.intakeTime : undefined,
         ),
     }),
     'booking',

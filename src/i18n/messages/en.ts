@@ -1313,6 +1313,8 @@ export const en = {
   "notification.one_project_suspended": "One of your projects was suspended.",
   "notification.new_quotation_request": "New quotation request",
   "notification.name_sent_quotation_request": "{customerName} sent you a new quotation request.",
+  "notification.name_sent_quotation_request_with_intake": "{customerName} sent you a new quotation request. Intake meeting: {intakeTime}.",
+  "notification.received_quotation_request_with_intake": "You received a new quotation request. Intake meeting: {intakeTime}.",
   "notification.you_received_quotation_request": "You received a new quotation request.",
   "notification.reminder_respond_request": "Reminder: respond to request",
   "notification.request_waiting_accept_reject": "A quotation request is still waiting for your accept or reject.",

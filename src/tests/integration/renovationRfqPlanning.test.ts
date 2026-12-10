@@ -19,7 +19,8 @@ vi.hoisted(() => {
   process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret';
   process.env.STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || 'sk_test_renovation_rfq';
 });
-vi.mock('../../utils/notifications/notify', () => ({ notify: vi.fn(async () => ({})), notifyAsync: vi.fn() }));
+const { notifyMock } = vi.hoisted(() => ({ notifyMock: vi.fn(async (..._args: any[]) => ({})) }));
+vi.mock('../../utils/notifications/notify', () => ({ notify: notifyMock, notifyAsync: vi.fn() }));
 
 import Booking from '../../models/booking';
 import CalendarReservation from '../../models/calendarReservation';
@@ -30,6 +31,9 @@ import { submitProject } from '../../handlers/Project';
 import { buildBookingBlockedRanges } from '../../utils/bookingBlocks';
 import { buildProjectScheduleProposals, validateProjectScheduleSelection } from '../../utils/scheduleEngine';
 import { loadSharedCalendarBusy } from '../../utils/support/calendarBusy';
+import { getEventDef } from '../../utils/notifications/registry';
+import { localizeNotificationText } from '../../i18n/notificationText';
+import { bookingForViewer } from '../../utils/invoiceVisibility';
 
 const response = () => {
   const res: any = { statusCode: 200, body: undefined };
@@ -193,6 +197,26 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
     expect(new Date(intake.startDate).toISOString()).toBe('2027-01-05T07:00:00.000Z');
     expect(await CalendarReservation.countDocuments({ sourceType: 'intake' })).toBe(12);
     expect(await CalendarReservation.countDocuments({ sourceType: 'intake', sourceId: new Types.ObjectId(String(next.body.booking._id)) })).toBe(12);
+  });
+
+  it('tells the professional the intake time and shows it to the customer without the intake team', async () => {
+    notifyMock.mockClear();
+    const res = await submitRfq();
+    expect(res.statusCode, JSON.stringify(res.body)).toBe(201);
+    const call = notifyMock.mock.calls.find((args: any[]) => args[0]?.eventKey === 'professional.rfq_received') as any[];
+    expect(call[0].context.intakeTime).toBe('2027-01-05 08:00-10:00 (Europe/Brussels)');
+    const built = getEventDef('professional.rfq_received')!.build(call[0].context);
+    expect(built.body).toBe('Reno Customer sent you a new quotation request. Intake meeting: 2027-01-05 08:00-10:00 (Europe/Brussels).');
+    expect(localizeNotificationText(built.body, 'nl')).toBe('Reno Customer heeft je een nieuwe offerteaanvraag gestuurd. Intakegesprek: 2027-01-05 08:00-10:00 (Europe/Brussels).');
+    expect(localizeNotificationText(built.body, 'fr')).toBe('Reno Customer vous a envoyé une nouvelle demande de devis. Visite sur place : 2027-01-05 08:00-10:00 (Europe/Brussels).');
+
+    // Booking detail: the professional sees the intake team, the customer the time only.
+    const stored: any = await Booking.findById(res.body.booking._id).lean();
+    expect(bookingForViewer(stored, 'professional').intakeSchedule.resources.map(String)).toEqual([String(intakeMember)]);
+    const customerView = bookingForViewer(stored, 'customer');
+    expect(new Date(customerView.intakeSchedule.startDate).toISOString()).toBe('2027-01-05T07:00:00.000Z');
+    expect(customerView.intakeSchedule.timeZone).toBe('Europe/Brussels');
+    expect(customerView.intakeSchedule.resources).toBeUndefined();
   });
 
   it('gives every intake at least one working day of notice, also for an RFQ sent after hours or before a weekend', async () => {

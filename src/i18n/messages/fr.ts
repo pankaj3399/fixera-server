@@ -1313,6 +1313,8 @@ export const fr: Record<MessageKey, string> = {
   "notification.one_project_suspended": "L'un de vos projets a été suspendu.",
   "notification.new_quotation_request": "Nouvelle demande de devis",
   "notification.name_sent_quotation_request": "{customerName} vous a envoyé une nouvelle demande de devis.",
+  "notification.name_sent_quotation_request_with_intake": "{customerName} vous a envoyé une nouvelle demande de devis. Visite sur place : {intakeTime}.",
+  "notification.received_quotation_request_with_intake": "Vous avez reçu une nouvelle demande de devis. Visite sur place : {intakeTime}.",
   "notification.you_received_quotation_request": "Vous avez reçu une nouvelle demande de devis.",
   "notification.reminder_respond_request": "Rappel : répondez à la demande",
   "notification.request_waiting_accept_reject": "Une demande de devis attend toujours que vous l'acceptiez ou la refusiez.",

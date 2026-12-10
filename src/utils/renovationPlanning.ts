@@ -113,3 +113,30 @@ export const intakeBlockedInterval = (intake: any): { start: Date; end: Date } |
 
 export const isPaidBookingStatus = (status: unknown): boolean =>
   (PAID_BOOKING_STATUSES as readonly string[]).includes(String(status));
+
+/**
+ * Language-neutral label for an intake: "2027-01-05 08:00-10:00
+ * (Europe/Brussels)", in the zone the intake was planned in. Used in the RFQ
+ * notification and email, whose text is translated around it.
+ */
+export const formatIntakeWindow = (intake: any): string | null => {
+  const start = intake?.startDate ? new Date(intake.startDate) : null;
+  const end = intake?.endDate ? new Date(intake.endDate) : null;
+  if (!start || !end || Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return null;
+  let timeZone = typeof intake?.timeZone === "string" && intake.timeZone.trim() ? intake.timeZone.trim() : "Europe/Brussels";
+  try {
+    new Intl.DateTimeFormat("en-GB", { timeZone });
+  } catch {
+    timeZone = "Europe/Brussels";
+  }
+  const parts = (date: Date) => {
+    const values = Object.fromEntries(new Intl.DateTimeFormat("en-GB", {
+      timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    }).formatToParts(date).map((part) => [part.type, part.value]));
+    return { day: `${values.year}-${values.month}-${values.day}`, time: `${values.hour}:${values.minute}` };
+  };
+  const from = parts(start);
+  const to = parts(end);
+  const range = from.day === to.day ? `${from.day} ${from.time}-${to.time}` : `${from.day} ${from.time} - ${to.day} ${to.time}`;
+  return `${range} (${timeZone})`;
+};

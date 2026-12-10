@@ -47,6 +47,7 @@ import {
   type BookingAdminAccess,
 } from '../../utils/bookingDetails/adminAccess';
 import { buildBookingCalendarKeys, IntakeSlotTakenError, reserveBookingCalendar, reserveIntakeCalendar } from '../../utils/support/bookingCalendar';
+import { formatIntakeWindow } from '../../utils/renovationPlanning';
 import { withAnonymizationWriteFence } from '../../utils/support/accountGuard';
 import {
   captureBookingSnapshotIfMissing,
@@ -1373,6 +1374,8 @@ export const createBooking = async (req: Request, res: Response, next: NextFunct
           bookingId: populated._id.toString(),
           customerName: populated.customer?.name,
           projectTitle: (populated as any).project?.title,
+          // Renovation RFQ: the intake planned for the intake team.
+          intakeTime: formatIntakeWindow((populated as any).intakeSchedule) || undefined,
         },
       });
     }
