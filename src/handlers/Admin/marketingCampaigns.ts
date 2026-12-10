@@ -741,32 +741,86 @@ export const listMarketingSubscribers = async (req: Request, res: Response) => {
     const limitNumber = Math.min(Math.max(Math.floor(Number(limit) || DEFAULT_LIMIT), 1), MAX_LIMIT);
     const skip = (pageNumber - 1) * limitNumber;
 
-    const query: Record<string, unknown> = {};
-    if (typeof region === 'string' && region.trim()) query.region = region.trim().toUpperCase();
+    const base: Record<string, unknown> = {};
+    if (typeof q === 'string' && q.trim().length >= 2) {
+      base.email = new RegExp(q.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    }
+    // Each dropdown filter is kept apart so its counts can apply every other
+    // active filter but not its own.
+    const filters: Record<'region' | 'locale' | 'service' | 'status', Record<string, unknown> | null> = {
+      region: null,
+      locale: null,
+      service: null,
+      status: null,
+    };
+    if (typeof region === 'string' && region.trim()) filters.region = { region: region.trim().toUpperCase() };
     if (typeof locale === 'string' && (MARKETING_LOCALES as readonly string[]).includes(locale)) {
-      query.locale = locale;
+      filters.locale = { locale };
     }
     if (typeof req.query.serviceKey === 'string' && req.query.serviceKey.trim()) {
-      query.$or = [
-        { serviceKeys: req.query.serviceKey.trim() },
-        { interestedServices: req.query.serviceKey.trim() },
-      ];
+      filters.service = {
+        $or: [
+          { serviceKeys: req.query.serviceKey.trim() },
+          { interestedServices: req.query.serviceKey.trim() },
+        ],
+      };
     }
-    if (status === 'active') query.unsubscribedAt = null;
-    if (status === 'unsubscribed') query.unsubscribedAt = { $ne: null };
-    if (typeof q === 'string' && q.trim().length >= 2) {
-      query.email = new RegExp(q.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-    }
+    if (status === 'active') filters.status = { unsubscribedAt: null };
+    if (status === 'unsubscribed') filters.status = { unsubscribedAt: { $ne: null } };
+    const matchExcept = (skipKey?: keyof typeof filters): Record<string, unknown> => {
+      const clauses = (Object.keys(filters) as Array<keyof typeof filters>)
+        .filter((key) => key !== skipKey && filters[key])
+        .map((key) => filters[key] as Record<string, unknown>);
+      return clauses.length ? { $and: [base, ...clauses] } : base;
+    };
+    const query = matchExcept();
+    const facetCounts = async (
+      match: Record<string, unknown>,
+      field: 'region' | 'locale' | 'service',
+    ): Promise<Array<{ value: string; count: number }>> => {
+      const rows = await MarketingSubscriber.aggregate<{ _id: unknown; count: number }>([
+        { $match: match },
+        ...(field === 'service'
+          ? [
+              // One count per subscriber per service, whichever field holds it,
+              // which is how the service filter matches.
+              {
+                $project: {
+                  value: {
+                    $setUnion: [
+                      { $ifNull: ['$serviceKeys', []] },
+                      { $ifNull: ['$interestedServices', []] },
+                    ],
+                  },
+                },
+              },
+              { $unwind: '$value' },
+            ]
+          : [{ $project: { value: `$${field}` } }]),
+        { $group: { _id: '$value', count: { $sum: 1 } } },
+      ]);
+      return rows
+        .filter((row) => typeof row._id === 'string' && row._id.trim())
+        .map((row) => ({ value: String(row._id), count: row.count }))
+        .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+    };
+    const statusMatch = matchExcept('status');
 
-    const [rows, total] = await Promise.all([
-      MarketingSubscriber.find(query)
-        .select('-unsubscribeToken')
-        .sort({ subscribedAt: -1 })
-        .skip(skip)
-        .limit(limitNumber)
-        .lean(),
-      MarketingSubscriber.countDocuments(query),
-    ]);
+    const [rows, total, regionFacet, localeFacet, serviceFacet, activeCount, unsubscribedCount] =
+      await Promise.all([
+        MarketingSubscriber.find(query)
+          .select('-unsubscribeToken')
+          .sort({ subscribedAt: -1 })
+          .skip(skip)
+          .limit(limitNumber)
+          .lean(),
+        MarketingSubscriber.countDocuments(query),
+        facetCounts(matchExcept('region'), 'region'),
+        facetCounts(matchExcept('locale'), 'locale'),
+        facetCounts(matchExcept('service'), 'service'),
+        MarketingSubscriber.countDocuments({ $and: [statusMatch, { unsubscribedAt: null }] }),
+        MarketingSubscriber.countDocuments({ $and: [statusMatch, { unsubscribedAt: { $ne: null } }] }),
+      ]);
 
     const normalizedEmails = rows
       .map((row) => normalizeEmail(row.emailNormalized || row.email))
@@ -797,6 +851,12 @@ export const listMarketingSubscribers = async (req: Request, res: Response) => {
           limit: limitNumber,
           total,
           totalPages: Math.max(1, Math.ceil(total / limitNumber)),
+        },
+        facets: {
+          region: regionFacet,
+          locale: localeFacet,
+          service: serviceFacet,
+          status: { active: activeCount, unsubscribed: unsubscribedCount },
         },
       },
     });

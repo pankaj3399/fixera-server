@@ -656,6 +656,57 @@ describeDb('invitation campaigns and lead audiences', () => {
     expect(providerNetworkAttempts).toEqual([]);
   });
 
+  it('returns subscriber counts per filter option that ignore only their own filter', async () => {
+    await seedSubscriber({ email: 'a@example.com', region: 'BE', locale: 'nl', serviceKeys: ['plumbing'] });
+    await seedSubscriber({ email: 'b@example.com', region: 'BE', locale: 'fr', serviceKeys: ['plumbing', 'painting'] });
+    await seedSubscriber({ email: 'c@example.com', region: 'NL', locale: 'nl', serviceKeys: ['painting'] });
+    await seedSubscriber({
+      email: 'd@example.com',
+      region: 'BE',
+      locale: 'nl',
+      serviceKeys: ['plumbing'],
+      unsubscribedAt: new Date('2026-02-01T00:00:00.000Z'),
+    });
+
+    const all = await request('GET', '/api/admin/marketing-subscribers?limit=100', { cookie: adminCookie });
+    expect(all.status).toBe(200);
+    expect(all.body.data.facets).toEqual({
+      region: [
+        { value: 'BE', count: 3 },
+        { value: 'NL', count: 1 },
+      ],
+      locale: [
+        { value: 'nl', count: 3 },
+        { value: 'fr', count: 1 },
+      ],
+      // Seeded rows hold each service as a key and a label; both are counted
+      // because the service filter matches either field.
+      service: [
+        { value: 'plumbing', count: 3 },
+        { value: 'Plumbing', count: 3 },
+        { value: 'painting', count: 2 },
+        { value: 'Painting', count: 2 },
+      ].sort((x, y) => y.count - x.count || x.value.localeCompare(y.value)),
+      status: { active: 3, unsubscribed: 1 },
+    });
+
+    const activeBelgium = await request(
+      'GET',
+      '/api/admin/marketing-subscribers?status=active&region=BE&limit=100',
+      { cookie: adminCookie },
+    );
+    expect(activeBelgium.body.data.pagination.total).toBe(2);
+    expect(activeBelgium.body.data.facets.region).toEqual([
+      { value: 'BE', count: 2 },
+      { value: 'NL', count: 1 },
+    ]);
+    expect(activeBelgium.body.data.facets.status).toEqual({ active: 2, unsubscribed: 1 });
+    expect(activeBelgium.body.data.facets.locale).toEqual([
+      { value: 'fr', count: 1 },
+      { value: 'nl', count: 1 },
+    ]);
+  });
+
   it('duplicates a sent campaign into a fresh draft without send state or statistics', async () => {
     await seedSubscriber({ email: 'subscriber@example.com', locale: 'nl' });
     await seedLead({ email: 'lead@example.com', locale: 'nl' });
