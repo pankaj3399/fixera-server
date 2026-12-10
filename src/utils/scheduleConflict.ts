@@ -12,7 +12,7 @@ export interface TeamConflict {
   otherStart?: Date;
   otherEnd?: Date;
   /** Where the conflict comes from; bookings are the historical default. */
-  source?: "booking" | "support" | "meeting" | "meeting_request";
+  source?: "booking" | "support" | "meeting" | "meeting_request" | "intake";
 }
 
 const ACTIVE_STATUSES = ["booked", "in_progress", "rescheduling_requested"];

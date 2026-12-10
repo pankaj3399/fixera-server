@@ -26,8 +26,10 @@ import {
   buildProjectScheduleWindow,
   getBookingScheduleOptions,
   getQuoteScheduleDurationOverride,
+  computePreparationWindow,
   validateProjectScheduleSelection,
 } from '../../utils/scheduleEngine';
+import { getRenovationPlanningResources, isOfflineRenovationPlanning } from '../../utils/renovationPlanning';
 import { applyReschedulePlanReset } from '../../utils/applyReschedulePlanReset';
 import {
   addWarrantyDuration,
@@ -257,7 +259,7 @@ export const buildScheduleUpdatePayload = async ({
 > => {
   if (booking.project) {
     const projectId = (booking.project as any)?._id?.toString?.() || String(booking.project);
-    const projectDoc = await Project.findById(projectId).select('subprojects extraOptions');
+    const projectDoc = await Project.findById(projectId).select('subprojects extraOptions category renovationPlanning');
     if (!projectDoc) {
       return {
         success: false,
@@ -290,7 +292,12 @@ export const buildScheduleUpdatePayload = async ({
     // get an execution end, a time zone, a resource plan and calendar
     // reservations like any other booking (FT3-19y). Only an RFQ without
     // quoted durations keeps the date-only fallback.
-    const quoteDurationOverride = isRfqSubproject ? getQuoteScheduleDurationOverride(booking) : undefined;
+    // Renovation with offline planning: the professional plans in their own
+    // system and blocks resources by hand, so Fixtract plans no execution
+    // (date-only start, like an RFQ without quoted durations).
+    const quoteDurationOverride = isRfqSubproject && !isOfflineRenovationPlanning(projectDoc)
+      ? getQuoteScheduleDurationOverride(booking)
+      : undefined;
 
     if (isRfqSubproject && !quoteDurationOverride) {
       const startDate = new Date(scheduledStartDate);
@@ -375,6 +382,14 @@ export const buildScheduleUpdatePayload = async ({
         scheduleData.assignedTeamMembers = window.assignedTeamMembers;
       } else if (Array.isArray(booking.assignedTeamMembers) && booking.assignedTeamMembers.length > 0) {
         scheduleData.assignedTeamMembers = booking.assignedTeamMembers;
+      }
+
+      // Renovation (Fixtract-managed planning): the planning team gets the
+      // quotation's preparation time, from now until the execution may start.
+      const planningResources = quoteDurationOverride ? getRenovationPlanningResources(projectDoc) : [];
+      if (planningResources.length > 0 && quoteDurationOverride?.preparation) {
+        const preparation = await computePreparationWindow(projectId, quoteDurationOverride.preparation as any);
+        if (preparation) scheduleData.preparationSchedule = { ...preparation, resources: planningResources };
       }
     }
 
@@ -1357,6 +1372,9 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
     if (hasExplicitExtraOptions && !optionsLocked) {
       booking.selectedExtraOptions = scheduleUpdate.data.selectedExtraOptions;
     }
+    // Only the first (unpaid) schedule selection sets the preparation window;
+    // reschedules keep it, as the preparation is already under way.
+    booking.preparationSchedule = scheduleUpdate.data.preparationSchedule;
 
     if (additionalNotes) {
       booking.rfqData = booking.rfqData || {} as any;

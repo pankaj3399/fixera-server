@@ -11,6 +11,7 @@ import {
   validateProjectScheduleSelection,
   applyWorkingDayExecutionMode,
   isQuantityDerivedExecution,
+  planRenovationIntake,
 } from "../../utils/scheduleEngine";
 import { resolveAvailability } from "../../utils/availabilityHelpers";
 import { presignS3Url, uploadToS3, generateFileName } from "../../utils/s3Upload";
@@ -1066,6 +1067,18 @@ export const createBooking = async (req: Request, res: Response, next: NextFunct
 
       if (typeof subprojectIndex === "number") {
         bookingData.selectedSubprojectIndex = subprojectIndex;
+      }
+
+      // Renovation RFQ: block the intake team for the intake duration plus
+      // intake buffer as soon as the RFQ is submitted, at the earliest time
+      // the whole intake team is free. A failed plan never blocks the RFQ.
+      if (isRfqSubproject) {
+        try {
+          const intake = await planRenovationIntake(String(projectId), subprojectIndex);
+          if (intake) (bookingData as any).intakeSchedule = intake;
+        } catch (intakeError) {
+          console.error('Renovation intake planning failed:', safeErrorSummary(intakeError));
+        }
       }
 
       if (

@@ -632,6 +632,27 @@ export interface IBooking extends Document {
   scheduledEndTime?: string;
   /** IANA zone recorded with the schedule; absent/null for legacy wall-clock data. */
   scheduleTimeZone?: string;
+  /**
+   * Renovation RFQ intake: planned when the RFQ is submitted for the project's
+   * intake team; blocks [startDate, bufferEndDate) on their calendars.
+   */
+  intakeSchedule?: {
+    startDate: Date;
+    endDate: Date;
+    bufferEndDate?: Date;
+    resources: Types.ObjectId[];
+    timeZone?: string;
+    scheduledAt?: Date;
+  };
+  /**
+   * Renovation (Fixtract-managed planning): the accepted quotation's
+   * preparation time for the planning team. Shown once paid; never blocks.
+   */
+  preparationSchedule?: {
+    startDate: Date;
+    endDate: Date;
+    resources: Types.ObjectId[];
+  };
   actualStartDate?: Date;
   actualEndDate?: Date;
   rescheduleRequest?: {
@@ -1548,6 +1569,25 @@ const BookingSchema = new Schema({
     match: [TIME_24H_REGEX, "Invalid time format. Expected HH:mm"],
   },
   scheduleTimeZone: { type: String, trim: true, maxlength: 64 },
+  intakeSchedule: {
+    type: new Schema({
+      startDate: { type: Date, required: true },
+      endDate: { type: Date, required: true },
+      bufferEndDate: { type: Date },
+      resources: [{ type: Schema.Types.ObjectId, ref: 'User' }],
+      timeZone: { type: String, trim: true, maxlength: 64 },
+      scheduledAt: { type: Date },
+    }, { _id: false }),
+    default: undefined,
+  },
+  preparationSchedule: {
+    type: new Schema({
+      startDate: { type: Date, required: true },
+      endDate: { type: Date, required: true },
+      resources: [{ type: Schema.Types.ObjectId, ref: 'User' }],
+    }, { _id: false }),
+    default: undefined,
+  },
   actualStartDate: { type: Date },
   actualEndDate: { type: Date },
   rescheduleRequest: {
@@ -1953,6 +1993,8 @@ const BookingSchema = new Schema({
 BookingSchema.index({ customer: 1, status: 1 });
 BookingSchema.index({ project: 1, status: 1 });
 BookingSchema.index({ project: 1, status: 1, scheduledStartDate: 1 });
+BookingSchema.index({ 'intakeSchedule.resources': 1, 'intakeSchedule.startDate': 1 }, { sparse: true });
+BookingSchema.index({ 'preparationSchedule.resources': 1 }, { sparse: true });
 BookingSchema.index({ bookingType: 1, status: 1 });
 BookingSchema.index({ 'location.coordinates': '2dsphere' }); // Geospatial queries
 BookingSchema.index({ createdAt: -1 }); // Sort by creation date

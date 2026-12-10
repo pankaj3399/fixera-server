@@ -1,0 +1,262 @@
+import mongoose, { Types } from 'mongoose';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+/**
+ * Notion "Renovation RFQ" (status Test). Renovation is RFQ-only with an intake
+ * meeting. The professional links three teams to durations:
+ * - intake team: intake duration + intake buffer, blocked after the RFQ;
+ * - planning team: the QUOTATION's preparation time, shown once accepted and
+ *   paid, never blocking (several preparations may overlap);
+ * - execution team: the QUOTATION's execution + buffer, only after the
+ *   preparation has passed.
+ * Offline planning: Fixtract plans no preparation or execution.
+ */
+
+const testUri = process.env.FIXERA_TEST_MONGODB_URI;
+const describeDb = testUri && /test/i.test(testUri) ? describe : describe.skip;
+
+vi.hoisted(() => {
+  process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret';
+  process.env.STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || 'sk_test_renovation_rfq';
+});
+vi.mock('../../utils/notifications/notify', () => ({ notify: vi.fn(async () => ({})), notifyAsync: vi.fn() }));
+
+import Booking from '../../models/booking';
+import CalendarReservation from '../../models/calendarReservation';
+import Project from '../../models/project';
+import { createBooking } from '../../handlers/Booking';
+import { buildScheduleUpdatePayload, setBookingSchedule } from '../../handlers/Booking/payment-integration';
+import { submitProject } from '../../handlers/Project';
+import { buildBookingBlockedRanges } from '../../utils/bookingBlocks';
+import { buildProjectScheduleProposals, validateProjectScheduleSelection } from '../../utils/scheduleEngine';
+import { loadSharedCalendarBusy } from '../../utils/support/calendarBusy';
+
+const response = () => {
+  const res: any = { statusCode: 200, body: undefined };
+  res.status = vi.fn((code: number) => { res.statusCode = code; return res; });
+  res.json = vi.fn((body: any) => { res.body = body; return res; });
+  return res;
+};
+
+const ZONE = 'Europe/Brussels';
+const pro = new Types.ObjectId();
+const intakeMember = new Types.ObjectId();
+const planner = new Types.ObjectId();
+const executor = new Types.ObjectId();
+const customer = new Types.ObjectId();
+const renovation = new Types.ObjectId();
+const painting = new Types.ObjectId();
+const location = { type: 'Point', coordinates: [4.35, 50.85], address: 'Main street 1', city: 'Brussels', country: 'BE', postalCode: '1000' };
+const HOUR = 60 * 60 * 1000;
+
+const renovationProject = (overrides: Record<string, unknown> = {}) => ({
+  _id: renovation, professionalId: pro, title: 'Complete kitchen renovation in Brussels area', status: 'published',
+  category: 'Renovation', service: 'Kitchen renovation', priceModel: 'rfq', timeMode: 'days',
+  description: 'Kitchen renovation', media: { images: [] }, distance: { countryCode: 'BE', address: 'Main street 1', maxKmRange: 50, useCompanyAddress: false, noBorders: false },
+  resources: [String(executor)], minResources: 1, minOverlapPercentage: 100,
+  intakeMeeting: { enabled: true, resources: [String(intakeMember)] },
+  renovationPlanning: { fixeraManaged: true, resources: [String(planner)] },
+  subprojects: [{
+    name: 'Kitchen', description: 'Full kitchen', pricing: { type: 'rfq', priceRange: { min: 5000, max: 20000 } },
+    // The project's own durations differ from the quotation on purpose.
+    preparationDuration: { value: 10, unit: 'days' },
+    executionDuration: { range: { min: 5, max: 20 }, unit: 'days' },
+    intakeDuration: { value: 2, unit: 'hours', buffer: 1 },
+  }],
+  ...overrides,
+});
+
+const submitRfq = async () => {
+  const res = response();
+  await createBooking({
+    user: { _id: String(customer) },
+    body: {
+      bookingType: 'project', projectId: String(renovation), selectedSubprojectIndex: 0, timeZone: ZONE,
+      rfqData: { serviceType: 'Kitchen renovation', description: 'Renovate the kitchen', answers: [] },
+    },
+  } as any, res, vi.fn());
+  return res;
+};
+
+/** A quote booking whose accepted quotation says: 2 days preparation, 3 days execution, 1 day buffer. */
+const acceptedQuoteBooking = async () => Booking.create({
+  customer, professional: pro, project: renovation, bookingType: 'project', status: 'quote_accepted', selectedSubprojectIndex: 0,
+  rfqData: { serviceType: 'Kitchen renovation', description: 'Quote' }, location,
+  vatDecision: { action: 'standard_rate', country: 'BE', standardRate: 21, appliedRate: 21 },
+  currentQuoteVersion: 1, acceptedQuoteVersion: 1,
+  quoteVersions: [{
+    version: 1, quotationNumber: `QT-2027-${Date.now()}-v1`, scope: 'Kitchen renovation works', description: 'Kitchen renovation',
+    warrantyDuration: { value: 12, unit: 'months' }, validUntil: new Date('2027-02-01T00:00:00Z'), createdAt: new Date('2027-01-01T00:00:00Z'),
+    totalAmount: 10000, currency: 'EUR',
+    preparationDuration: { value: 2, unit: 'days' }, executionDuration: { value: 3, unit: 'days' }, bufferDuration: { value: 1, unit: 'days' },
+  }],
+  quote: { amount: 10000, currency: 'EUR' },
+  milestonePayments: [{ title: 'Deposit', amount: 10000, order: 0, status: 'pending', dueCondition: 'on_start' }],
+});
+
+describeDb('Renovation RFQ: intake, preparation and execution planning (disposable Mongo)', () => {
+  beforeAll(async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    // Monday 4 Jan 2027, 08:00 in Brussels.
+    vi.setSystemTime(new Date('2027-01-04T07:00:00Z'));
+    await mongoose.connect(testUri!, { dbName: `renovation_rfq_${process.pid}_${Date.now().toString(36)}`, autoCreate: false, autoIndex: false });
+    const availability = Object.fromEntries(['monday', 'tuesday', 'wednesday', 'thursday', 'friday'].map(key => [key, { available: true, startTime: '08:00', endTime: '17:00' }]));
+    const employee = (id: Types.ObjectId, name: string) => ({
+      _id: id, name, email: `${name.toLowerCase()}-reno@test.example`, role: 'employee',
+      employee: { companyId: String(pro), isActive: true, availabilityPreference: 'same_as_company' },
+    });
+    await mongoose.connection.collection('users').insertMany([
+      { _id: pro, name: 'Reno Pro', email: 'reno-pro@test.example', role: 'professional', professionalStatus: 'approved',
+        businessInfo: { timezone: ZONE, country: 'BE' }, companyAvailability: availability },
+      employee(intakeMember, 'Ines'), employee(planner, 'Pieter'), employee(executor, 'Eddy'),
+      { _id: customer, name: 'Reno Customer', email: 'reno-customer@test.example', role: 'customer', customerType: 'individual', location },
+    ]);
+    await mongoose.connection.collection('projects').insertMany([
+      renovationProject(),
+      { _id: painting, professionalId: pro, title: 'Painting', status: 'published', category: 'Painting', service: 'Painting',
+        resources: [String(planner)], minResources: 1, minOverlapPercentage: 100, timeMode: 'days', distance: { countryCode: 'BE' },
+        subprojects: [{ name: 'Wall', pricing: { type: 'fixed', amount: 100 }, executionDuration: { value: 1, unit: 'days' } }] },
+    ]);
+    await mongoose.connection.createCollection('counters');
+    await CalendarReservation.createCollection();
+    await CalendarReservation.createIndexes();
+  });
+
+  afterAll(async () => {
+    await mongoose.connection.dropDatabase();
+    await mongoose.disconnect();
+    vi.useRealTimers();
+  });
+
+  beforeEach(async () => {
+    await Booking.deleteMany({});
+    await CalendarReservation.deleteMany({});
+    await Project.collection.replaceOne({ _id: renovation }, renovationProject());
+  });
+
+  it('blocks the intake team for intake duration + intake buffer as soon as the RFQ is submitted', async () => {
+    const res = await submitRfq();
+    expect(res.statusCode, JSON.stringify(res.body)).toBe(201);
+    const booking: any = await Booking.findById(res.body.booking._id).lean();
+    expect(booking.status).toBe('rfq');
+    const intake = booking.intakeSchedule;
+    expect(intake.resources.map(String)).toEqual([String(intakeMember)]);
+    // First free intake slot: Monday 08:00 Brussels, 2 hours, then 1 hour buffer.
+    expect(new Date(intake.startDate).toISOString()).toBe('2027-01-04T07:00:00.000Z');
+    expect(new Date(intake.endDate).getTime() - new Date(intake.startDate).getTime()).toBe(2 * HOUR);
+    expect(new Date(intake.bufferEndDate).getTime() - new Date(intake.endDate).getTime()).toBe(1 * HOUR);
+
+    // The intake blocks the intake team (engine, meetings, support, team calendars) ...
+    const busy = await loadSharedCalendarBusy([intakeMember, planner, executor]);
+    expect(busy.byUser.get(String(intakeMember))).toEqual([{ start: Date.parse('2027-01-04T07:00:00Z'), end: Date.parse('2027-01-04T10:00:00Z') }]);
+    expect(busy.byUser.has(String(planner))).toBe(false);
+    expect(busy.byUser.has(String(executor))).toBe(false);
+    const ranges = await buildBookingBlockedRanges(intakeMember);
+    expect(ranges.map((range) => range.reason)).toEqual(['intake', 'intake-buffer']);
+
+    // ... so the next RFQ's intake starts after this intake and its buffer.
+    const second = await submitRfq();
+    const secondIntake: any = (await Booking.findById(second.body.booking._id).lean())!.intakeSchedule;
+    expect(new Date(secondIntake.startDate).toISOString()).toBe('2027-01-04T10:00:00.000Z');
+
+    // A rejected (cancelled) RFQ releases its intake.
+    await Booking.updateOne({ _id: booking._id }, { $set: { status: 'cancelled' } });
+    const after = await loadSharedCalendarBusy([intakeMember]);
+    expect(after.byUser.get(String(intakeMember))).toEqual([{ start: Date.parse('2027-01-04T10:00:00Z'), end: Date.parse('2027-01-04T13:00:00Z') }]);
+  });
+
+  it('schedules the execution with the quotation durations, only after the quotation preparation has passed', async () => {
+    const booking = await acceptedQuoteBooking();
+    // Quotation preparation is 2 working days (Mon, Tue): Tuesday is too early ...
+    const early = await buildScheduleUpdatePayload({ booking, scheduledStartDate: '2027-01-05' });
+    expect(early.success).toBe(false);
+    // ... Wednesday is fine, although the project itself says 10 days of preparation.
+    const update = await buildScheduleUpdatePayload({ booking, scheduledStartDate: '2027-01-06' });
+    expect(update.success, JSON.stringify(update)).toBe(true);
+    const data = (update as any).data;
+    expect(new Date(data.scheduledStartDate).toISOString()).toBe('2027-01-05T23:00:00.000Z');
+    // Execution: 3 working days from the quotation (Wed-Fri), not the project's 5-20 days.
+    expect(new Date(data.scheduledExecutionEndDate).toISOString().slice(0, 10)).toBe('2027-01-08');
+    expect(data.scheduledBufferEndDate).toBeInstanceOf(Date);
+    expect((data.assignedTeamMembers || []).map(String)).toEqual([String(executor)]);
+    // Preparation for the planning team: the quotation's 2 days, from now.
+    expect(data.preparationSchedule.resources.map(String)).toEqual([String(planner)]);
+    expect(new Date(data.preparationSchedule.startDate).toISOString()).toBe('2027-01-04T07:00:00.000Z');
+    expect(new Date(data.preparationSchedule.endDate).toISOString()).toBe('2027-01-05T23:00:00.000Z');
+  });
+
+  it('shows the quoted preparation to the planning team only after the quotation is accepted AND paid, and never as blocking', async () => {
+    const booking = await acceptedQuoteBooking();
+    const res = response();
+    await setBookingSchedule({ user: { _id: customer }, params: { bookingId: String(booking._id) }, body: { scheduledStartDate: '2027-01-06' } } as any, res);
+    expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
+    const stored: any = await Booking.findById(booking._id).lean();
+    expect(stored.preparationSchedule.resources.map(String)).toEqual([String(planner)]);
+
+    // Accepted but not paid: nothing on the planning team's calendar yet.
+    expect(await buildBookingBlockedRanges(planner, { includePreparation: true })).toEqual([]);
+
+    await Booking.updateOne({ _id: booking._id }, { $set: { status: 'booked' } });
+    const shown = await buildBookingBlockedRanges(planner, { includePreparation: true });
+    expect(shown.map((range) => [range.reason, range.startDate, range.endDate])).toEqual([
+      ['preparation', '2027-01-04T07:00:00.000Z', '2027-01-05T23:00:00.000Z'],
+    ]);
+    // Availability and conflict checks never see it.
+    expect(await buildBookingBlockedRanges(planner)).toEqual([]);
+    expect((await loadSharedCalendarBusy([planner])).byUser.has(String(planner))).toBe(false);
+  });
+
+  it('lets preparations overlap and keeps the planning team bookable during a preparation', async () => {
+    const baseline = await buildProjectScheduleProposals(String(painting), 0);
+    for (let index = 0; index < 2; index += 1) {
+      await Booking.create({
+        customer, professional: pro, project: renovation, bookingType: 'project', status: 'booked',
+        rfqData: { serviceType: 'Kitchen renovation', description: `Prep ${index}` }, location,
+        vatDecision: { action: 'standard_rate', country: 'BE', standardRate: 21, appliedRate: 21 },
+        quote: { amount: 10000, currency: 'EUR' },
+        preparationSchedule: { startDate: new Date('2027-01-04T07:00:00Z'), endDate: new Date('2027-01-08T16:00:00Z'), resources: [planner] },
+      });
+    }
+    const shown = await buildBookingBlockedRanges(planner, { includePreparation: true });
+    expect(shown.filter((range) => range.reason === 'preparation')).toHaveLength(2);
+
+    // The planner (sole resource of a painting project) is still bookable on
+    // every day of both preparations.
+    const proposals = await buildProjectScheduleProposals(String(painting), 0);
+    expect(proposals?.earliestBookableDate).toBe(baseline?.earliestBookableDate);
+    const validation = await validateProjectScheduleSelection({ projectId: String(painting), subprojectIndex: 0, startDate: '2027-01-05' });
+    expect(validation.valid, (validation as any).reason).toBe(true);
+  });
+
+  it('offline planning: the intake is still planned, but Fixtract plans no preparation or execution', async () => {
+    await Project.collection.updateOne({ _id: renovation }, { $set: { 'renovationPlanning.fixeraManaged': false } });
+    const rfq = await submitRfq();
+    expect(rfq.statusCode, JSON.stringify(rfq.body)).toBe(201);
+    expect((await Booking.findById(rfq.body.booking._id).lean() as any).intakeSchedule.resources.map(String)).toEqual([String(intakeMember)]);
+
+    const booking = await acceptedQuoteBooking();
+    const update = await buildScheduleUpdatePayload({ booking, scheduledStartDate: '2027-01-06' });
+    expect(update.success).toBe(true);
+    const data = (update as any).data;
+    expect(data.scheduledStartDate).toBeInstanceOf(Date);
+    expect(data.scheduledExecutionEndDate).toBeUndefined();
+    expect(data.scheduledBufferEndDate).toBeUndefined();
+    expect(data.preparationSchedule).toBeUndefined();
+  });
+
+  it('refuses to submit a renovation project that is not RFQ-only or has no intake team', async () => {
+    const draft = new Types.ObjectId();
+    await mongoose.connection.collection('projects').insertOne(renovationProject({
+      _id: draft, status: 'draft', customerPresence: 'available',
+      description: 'A complete kitchen renovation with demolition, plumbing, electricity, tiling and the installation of new cabinets.',
+      intakeMeeting: { enabled: true, resources: [] },
+      subprojects: [{ name: 'Kitchen', description: 'Full kitchen', pricing: { type: 'fixed', amount: 9000 }, executionDuration: { value: 5, unit: 'days' } }],
+    }));
+    const res = response();
+    await submitProject({ params: { id: String(draft) }, user: { id: String(pro), _id: pro } } as any, res);
+    expect(res.statusCode).toBe(400);
+    const messages = (res.body?.qualityChecks || []).map((check: any) => check.message);
+    expect(messages).toContain('Renovation packages must be priced on request (RFQ)');
+    expect(messages).toContain('At least one intake meeting resource is required for renovation');
+  });
+});
