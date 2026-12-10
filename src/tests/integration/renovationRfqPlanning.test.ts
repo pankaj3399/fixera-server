@@ -141,14 +141,16 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
     expect(booking.status).toBe('rfq');
     const intake = booking.intakeSchedule;
     expect(intake.resources.map(String)).toEqual([String(intakeMember)]);
-    // First free intake slot: Monday 08:00 Brussels, 2 hours, then 1 hour buffer.
-    expect(new Date(intake.startDate).toISOString()).toBe('2027-01-04T07:00:00.000Z');
+    // Never within the hour: one working day of notice. Sent Monday 08:00, so
+    // the first free intake slot is Tuesday 08:00 Brussels, 2 hours, then a
+    // 1 hour buffer.
+    expect(new Date(intake.startDate).toISOString()).toBe('2027-01-05T07:00:00.000Z');
     expect(new Date(intake.endDate).getTime() - new Date(intake.startDate).getTime()).toBe(2 * HOUR);
     expect(new Date(intake.bufferEndDate).getTime() - new Date(intake.endDate).getTime()).toBe(1 * HOUR);
 
     // The intake blocks the intake team (engine, meetings, support, team calendars) ...
     const busy = await loadSharedCalendarBusy([intakeMember, planner, executor]);
-    expect(busy.byUser.get(String(intakeMember))).toEqual([{ start: Date.parse('2027-01-04T07:00:00Z'), end: Date.parse('2027-01-04T10:00:00Z') }]);
+    expect(busy.byUser.get(String(intakeMember))).toEqual([{ start: Date.parse('2027-01-05T07:00:00Z'), end: Date.parse('2027-01-05T10:00:00Z') }]);
     expect(busy.byUser.has(String(planner))).toBe(false);
     expect(busy.byUser.has(String(executor))).toBe(false);
     const ranges = await buildBookingBlockedRanges(intakeMember);
@@ -157,12 +159,24 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
     // ... so the next RFQ's intake starts after this intake and its buffer.
     const second = await submitRfq();
     const secondIntake: any = (await Booking.findById(second.body.booking._id).lean())!.intakeSchedule;
-    expect(new Date(secondIntake.startDate).toISOString()).toBe('2027-01-04T10:00:00.000Z');
+    expect(new Date(secondIntake.startDate).toISOString()).toBe('2027-01-05T10:00:00.000Z');
 
     // A rejected (cancelled) RFQ releases its intake.
     await Booking.updateOne({ _id: booking._id }, { $set: { status: 'cancelled' } });
     const after = await loadSharedCalendarBusy([intakeMember]);
-    expect(after.byUser.get(String(intakeMember))).toEqual([{ start: Date.parse('2027-01-04T10:00:00Z'), end: Date.parse('2027-01-04T13:00:00Z') }]);
+    expect(after.byUser.get(String(intakeMember))).toEqual([{ start: Date.parse('2027-01-05T10:00:00Z'), end: Date.parse('2027-01-05T13:00:00Z') }]);
+  });
+
+  it('gives every intake at least one working day of notice, also for an RFQ sent after hours or before a weekend', async () => {
+    // Friday 8 Jan 2027, 18:00 Brussels: the notice day is Monday, the intake Tuesday.
+    vi.setSystemTime(new Date('2027-01-08T17:00:00Z'));
+    try {
+      const res = await submitRfq();
+      const intake: any = (await Booking.findById(res.body.booking._id).lean())!.intakeSchedule;
+      expect(new Date(intake.startDate).toISOString()).toBe('2027-01-12T07:00:00.000Z');
+    } finally {
+      vi.setSystemTime(new Date('2027-01-04T07:00:00Z'));
+    }
   });
 
   it('schedules the execution with the quotation durations, only after the quotation preparation has passed', async () => {

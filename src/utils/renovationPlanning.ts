@@ -61,6 +61,15 @@ const positiveDuration = (value: unknown, unit: unknown): Duration | null => {
 };
 
 /**
+ * Notice before an intake: one working day, applied through the engine's
+ * preparation rule (the lead time every booking gets from its preparation
+ * duration). An RFQ sent during working hours gets an intake from the next
+ * working day on; one sent after hours or on a day off counts the next
+ * working day as the notice day.
+ */
+export const INTAKE_LEAD_TIME: Duration = { value: 1, unit: "days" };
+
+/**
  * Intake team and durations for the booked package, or null when the project
  * is not a renovation or has no intake team or intake duration. The intake
  * buffer has no unit of its own: it uses the intake duration's unit.
@@ -79,7 +88,7 @@ export const getRenovationIntakePlan = (project: any, subprojectIndex?: number) 
     resources,
     durationOverride: {
       execution,
-      preparation: { value: 0, unit: "hours" as const },
+      preparation: INTAKE_LEAD_TIME,
       buffer,
     },
   };
