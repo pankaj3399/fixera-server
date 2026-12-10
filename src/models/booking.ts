@@ -2045,6 +2045,10 @@ BookingSchema.post("save", async function (doc) {
     } else {
       await releaseCalendarReservations("booking", doc._id, session || undefined);
     }
+    // A cancelled or refunded RFQ also frees its renovation intake slot.
+    if (doc.status === "cancelled" || doc.status === "refunded") {
+      await releaseCalendarReservations("intake", doc._id, session || undefined);
+    }
     if (doc.calendarReleasePending) {
       // In the save's own transaction: an unsessioned write to this document
       // would wait on the transaction's lock until the transaction times out.

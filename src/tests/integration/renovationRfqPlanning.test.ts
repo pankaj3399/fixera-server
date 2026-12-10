@@ -167,6 +167,34 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
     expect(after.byUser.get(String(intakeMember))).toEqual([{ start: Date.parse('2027-01-05T10:00:00Z'), end: Date.parse('2027-01-05T13:00:00Z') }]);
   });
 
+  it('never gives two RFQs sent at the same moment the same intake slot', async () => {
+    const responses = await Promise.all([submitRfq(), submitRfq(), submitRfq()]);
+    for (const res of responses) expect(res.statusCode, JSON.stringify(res.body)).toBe(201);
+    const intakes = (await Booking.find({ _id: { $in: responses.map((res) => res.body.booking._id) } }).lean())
+      .map((booking: any) => booking.intakeSchedule)
+      .sort((a: any, b: any) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime());
+    expect(intakes.map((intake: any) => new Date(intake.startDate).toISOString())).toEqual([
+      '2027-01-05T07:00:00.000Z', '2027-01-05T10:00:00.000Z', '2027-01-05T13:00:00.000Z',
+    ]);
+    for (let index = 1; index < intakes.length; index += 1) {
+      expect(new Date(intakes[index].startDate).getTime()).toBeGreaterThanOrEqual(new Date(intakes[index - 1].bufferEndDate).getTime());
+    }
+    // Each intake holds its own reservation keys (3 hours = 12 quarter-hour keys).
+    expect(await CalendarReservation.countDocuments({ sourceType: 'intake' })).toBe(36);
+  });
+
+  it('frees a released intake for the next RFQ, however the RFQ was ended', async () => {
+    const rfq = await submitRfq();
+    // Ended with a plain update (no save hook), as the RFQ reject handler does.
+    await Booking.updateOne({ _id: rfq.body.booking._id }, { $set: { status: 'cancelled' } });
+    expect(await CalendarReservation.countDocuments({ sourceType: 'intake' })).toBe(12);
+    const next = await submitRfq();
+    const intake: any = (await Booking.findById(next.body.booking._id).lean())!.intakeSchedule;
+    expect(new Date(intake.startDate).toISOString()).toBe('2027-01-05T07:00:00.000Z');
+    expect(await CalendarReservation.countDocuments({ sourceType: 'intake' })).toBe(12);
+    expect(await CalendarReservation.countDocuments({ sourceType: 'intake', sourceId: new Types.ObjectId(String(next.body.booking._id)) })).toBe(12);
+  });
+
   it('gives every intake at least one working day of notice, also for an RFQ sent after hours or before a weekend', async () => {
     // Friday 8 Jan 2027, 18:00 Brussels: the notice day is Monday, the intake Tuesday.
     vi.setSystemTime(new Date('2027-01-08T17:00:00Z'));

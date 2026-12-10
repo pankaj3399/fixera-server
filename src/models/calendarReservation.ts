@@ -1,6 +1,6 @@
 import { Schema, model, Document, Types } from "mongoose";
 
-export type CalendarReservationSource = "support" | "meeting" | "meeting_request" | "booking";
+export type CalendarReservationSource = "support" | "meeting" | "meeting_request" | "booking" | "intake";
 
 /**
  * Shared unique reservation keys for every calendar writer that can occupy an
@@ -27,7 +27,7 @@ const calendarReservationSchema = new Schema<ICalendarReservation>(
     key: { type: String, required: true, trim: true, maxlength: 200 },
     sourceType: {
       type: String,
-      enum: ["support", "meeting", "meeting_request", "booking"],
+      enum: ["support", "meeting", "meeting_request", "booking", "intake"],
       required: true,
     },
     sourceId: { type: Schema.Types.ObjectId, required: true },

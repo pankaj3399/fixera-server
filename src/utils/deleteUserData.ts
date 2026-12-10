@@ -164,6 +164,7 @@ export async function deleteUserData(userId: mongoose.Types.ObjectId) {
   await Booking.deleteMany({ $or: [{ customer: userId }, { professional: userId }] });
   for (const booking of bookings) {
     await releaseCalendarReservations("booking", booking._id);
+    await releaseCalendarReservations("intake", booking._id);
   }
   await mongoose.connection.collection("payments").deleteMany({ $or: [{ customer: userId }, { professional: userId }] });
   await Project.deleteMany({ professionalId: userId });

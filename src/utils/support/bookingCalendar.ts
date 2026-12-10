@@ -1,9 +1,11 @@
 import { Types, type ClientSession } from "mongoose";
 import CalendarReservation from "../../models/calendarReservation";
 import { findSharedCalendarConflicts, type SharedCalendarBusySource } from "./calendarBusy";
+import { intakeBlockedInterval } from "../renovationPlanning";
 import {
   buildCalendarReservationKeysForInterval,
   calendarSlotUnavailableError,
+  pruneReleasedIntakeReservations,
   releaseCalendarReservations,
   reserveCalendarKeys,
   type CalendarReservationKey,
@@ -220,6 +222,7 @@ export async function reserveBookingCalendar(
   const keys = buildBookingCalendarKeys(booking);
   if (keys.length === 0) return;
   const bookingId = new Types.ObjectId(String(booking._id));
+  await pruneReleasedIntakeReservations(keys.map((entry) => entry.key), session);
   const takenQuery = CalendarReservation.find({ key: { $in: keys.map((entry) => entry.key) } })
     .select("key sourceType sourceId userId startAt endAt")
     .lean();
@@ -272,6 +275,63 @@ export async function releaseBookingCalendar(
   await releaseCalendarReservations("booking", bookingId, session);
 }
 
+/** Thrown when another RFQ claimed the intake slot first; the caller plans again. */
+export class IntakeSlotTakenError extends Error {
+  constructor() {
+    super("The intake slot was just taken by another request");
+    this.name = "IntakeSlotTakenError";
+  }
+}
+
+/** Reservation keys an RFQ intake holds: each intake team member, intake through buffer. */
+export function buildIntakeCalendarKeys(intake: unknown): CalendarReservationKey[] {
+  const interval = intakeBlockedInterval(intake);
+  if (!interval) return [];
+  const keys = new Map<string, CalendarReservationKey>();
+  for (const resource of ((intake as { resources?: unknown[] })?.resources || [])) {
+    const userId = String((resource as { _id?: unknown })?._id ?? resource ?? "");
+    if (!Types.ObjectId.isValid(userId)) continue;
+    for (const entry of buildCalendarReservationKeysForInterval({
+      role: "professional",
+      userId,
+      startAt: interval.start,
+      endAt: interval.end,
+    })) {
+      keys.set(entry.key, entry);
+    }
+  }
+  return Array.from(keys.values());
+}
+
+/**
+ * Claim an RFQ intake's slot on the shared reservation keys, in the same
+ * transaction as the booking row. Two RFQs planned at the same moment get the
+ * same earliest slot; the unique keys let only one of them commit it.
+ */
+export async function reserveIntakeCalendar(
+  bookingId: Types.ObjectId | string,
+  intake: unknown,
+  session?: ClientSession,
+): Promise<void> {
+  const keys = buildIntakeCalendarKeys(intake);
+  if (keys.length === 0) return;
+  await pruneReleasedIntakeReservations(keys.map((entry) => entry.key), session);
+  try {
+    await reserveCalendarKeys({ sourceType: "intake", sourceId: bookingId, keys }, session);
+  } catch (error) {
+    if ((error as { code?: unknown })?.code === "SLOT_UNAVAILABLE") throw new IntakeSlotTakenError();
+    throw error;
+  }
+}
+
+export async function releaseIntakeCalendar(
+  bookingId: Types.ObjectId | string,
+  session?: ClientSession,
+): Promise<void> {
+  if (!Types.ObjectId.isValid(String(bookingId))) return;
+  await releaseCalendarReservations("intake", bookingId, session);
+}
+
 /**
  * Atomically move a booking's reservation keys. Must run inside the same
  * transaction as the booking schedule write so a failed reservation rolls the
@@ -322,6 +382,9 @@ export async function findBookingCalendarConflicts(params: {
     userId: { $in: members.map((id) => new Types.ObjectId(id)) },
     startAt: { $lt: params.endAt },
     endAt: { $gt: params.startAt },
+    // Live intakes come from the shared busy sources above, which know when
+    // an RFQ released its intake and skip the booking's own intake.
+    sourceType: { $ne: "intake" },
   };
   if (params.bookingId) {
     reservationFilter.$nor = [

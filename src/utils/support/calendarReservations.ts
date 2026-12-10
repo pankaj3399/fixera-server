@@ -77,6 +77,44 @@ function isDuplicateKey(error: unknown): boolean {
   return code === 11000 || code === 11001;
 }
 
+/**
+ * Renovation intakes hold their slots under sourceType "intake" until the RFQ
+ * is cancelled or refunded. The save hook and the RFQ reject handler release
+ * them; a writer ending an RFQ with another plain update would leave them
+ * behind. Booking and intake writers call this before claiming keys (a
+ * duplicate key aborts the surrounding transaction, so it cannot run after a
+ * collision): rows of intakes that no longer hold the calendar are removed,
+ * and a live intake keeps its rows so the writer collides as usual. Returns
+ * the number of rows removed.
+ */
+export async function pruneReleasedIntakeReservations(
+  keys: string[],
+  session?: ClientSession,
+): Promise<number> {
+  if (keys.length === 0) return 0;
+  const rowsQuery = CalendarReservation.find({ key: { $in: keys }, sourceType: "intake" })
+    .select("_id sourceId")
+    .lean();
+  if (session) rowsQuery.session(session);
+  const rows = (await rowsQuery) as Array<{ _id: Types.ObjectId; sourceId: Types.ObjectId }>;
+  if (rows.length === 0) return 0;
+  // Lazy: the booking model imports this module for its release hook.
+  const { default: Booking } = await import("../../models/booking");
+  const { INTAKE_RELEASED_STATUSES } = await import("../renovationPlanning");
+  const bookingIds = Array.from(new Set(rows.map((row) => String(row.sourceId))));
+  const liveQuery = Booking.find({
+    _id: { $in: bookingIds.map((id) => new Types.ObjectId(id)) },
+    status: { $nin: [...INTAKE_RELEASED_STATUSES] },
+    "intakeSchedule.startDate": { $ne: null },
+  }).select("_id").lean();
+  if (session) liveQuery.session(session);
+  const live = new Set(((await liveQuery) as Array<{ _id: unknown }>).map((row) => String(row._id)));
+  const stale = rows.filter((row) => !live.has(String(row.sourceId))).map((row) => row._id);
+  if (stale.length === 0) return 0;
+  await CalendarReservation.deleteMany({ _id: { $in: stale } }, session ? { session } : undefined);
+  return stale.length;
+}
+
 export async function reserveCalendarKeys(
   input: {
     sourceType: CalendarReservationSource;
