@@ -296,6 +296,8 @@ export interface IBookingScheduleSnapshot {
   resourcePlan?: { resourceId: Types.ObjectId; days: Date[] }[];
   /** Zone the proposed start was built in (reschedule proposals only). */
   scheduleTimeZone?: string;
+  /** Renovation RFQ preparation computed for a reschedule proposal. */
+  preparationSchedule?: { startDate: Date; endDate: Date; resources: Types.ObjectId[] };
 }
 
 export interface IBooking extends Document {
@@ -915,6 +917,13 @@ const QuoteServiceLocationSchema = new Schema(
   },
   { _id: false },
 );
+
+/** Renovation RFQ: the planning team's quoted preparation (shown, never blocking). */
+const PreparationScheduleSchema = new Schema({
+  startDate: { type: Date, required: true },
+  endDate: { type: Date, required: true },
+  resources: [{ type: Schema.Types.ObjectId, ref: 'User' }],
+}, { _id: false });
 
 const BookingSchema = new Schema({
   // Core references
@@ -1581,11 +1590,7 @@ const BookingSchema = new Schema({
     default: undefined,
   },
   preparationSchedule: {
-    type: new Schema({
-      startDate: { type: Date, required: true },
-      endDate: { type: Date, required: true },
-      resources: [{ type: Schema.Types.ObjectId, ref: 'User' }],
-    }, { _id: false }),
+    type: PreparationScheduleSchema,
     default: undefined,
   },
   actualStartDate: { type: Date },
@@ -1631,6 +1636,8 @@ const BookingSchema = new Schema({
         type: Schema.Types.ObjectId,
         ref: 'User',
       }],
+      /** Renovation RFQ: the preparation window computed for this proposal. */
+      preparationSchedule: { type: PreparationScheduleSchema, default: undefined },
     },
     respondedAt: { type: Date },
     respondedBy: {

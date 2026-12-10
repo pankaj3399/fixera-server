@@ -1372,7 +1372,7 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
     if (hasExplicitExtraOptions && !optionsLocked) {
       booking.selectedExtraOptions = scheduleUpdate.data.selectedExtraOptions;
     }
-    // Only the first (unpaid) schedule selection sets the preparation window;
+    // Each (unpaid) schedule selection sets the preparation window; accepted
     // reschedules keep it, as the preparation is already under way.
     booking.preparationSchedule = scheduleUpdate.data.preparationSchedule;
 
@@ -1632,6 +1632,7 @@ export const requestBookingReschedule = async (req: Request, res: Response) => {
         // The zone the proposed start was built in: emails print it in that
         // zone and accepting the proposal moves the booking to it.
         ...(proposedSchedule.data.scheduleTimeZone ? { scheduleTimeZone: proposedSchedule.data.scheduleTimeZone } : {}),
+        ...(proposedSchedule.data.preparationSchedule ? { preparationSchedule: proposedSchedule.data.preparationSchedule } : {}),
       },
     } as any;
     booking.statusHistory = booking.statusHistory || [];
@@ -1826,6 +1827,12 @@ export const respondToBookingReschedule = async (req: Request, res: Response) =>
       // in that zone (emails, reminders, documents).
       if ((proposedSchedule as any).scheduleTimeZone) booking.scheduleTimeZone = (proposedSchedule as any).scheduleTimeZone;
       applyScheduleFields(booking, proposedSchedule || {});
+      // Renovation RFQ: a preparation the planning team already started is
+      // carried over unchanged. A booking without one (scheduled before
+      // preparation windows existed) takes the one computed for the proposal.
+      if (!booking.preparationSchedule?.startDate && (proposedSchedule as any)?.preparationSchedule?.startDate) {
+        booking.preparationSchedule = (proposedSchedule as any).preparationSchedule;
+      }
       // Client bug list #9b: the new start date overrules earlier manual
       // planning (day-mode only; hour-mode planning stays untouched).
       await applyReschedulePlanReset(booking, (req as any).user._id, proposedSchedule.resourcePlan, previousResourcePlan, {

@@ -25,7 +25,7 @@ import Booking from '../../models/booking';
 import CalendarReservation from '../../models/calendarReservation';
 import Project from '../../models/project';
 import { createBooking } from '../../handlers/Booking';
-import { buildScheduleUpdatePayload, setBookingSchedule } from '../../handlers/Booking/payment-integration';
+import { buildScheduleUpdatePayload, requestBookingReschedule, respondToBookingReschedule, setBookingSchedule } from '../../handlers/Booking/payment-integration';
 import { submitProject } from '../../handlers/Project';
 import { buildBookingBlockedRanges } from '../../utils/bookingBlocks';
 import { buildProjectScheduleProposals, validateProjectScheduleSelection } from '../../utils/scheduleEngine';
@@ -264,6 +264,40 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
     // Availability and conflict checks never see it.
     expect(await buildBookingBlockedRanges(planner)).toEqual([]);
     expect((await loadSharedCalendarBusy([planner])).byUser.has(String(planner))).toBe(false);
+  });
+
+  it('carries the preparation through an accepted reschedule, and gives one to a booking that had none', async () => {
+    const reschedule = async (bookingId: unknown, date: string) => {
+      const request = response();
+      await requestBookingReschedule({ user: { _id: pro }, params: { bookingId: String(bookingId) }, body: { scheduledStartDate: date, reason: 'Supplier delay' } } as any, request);
+      expect(request.statusCode, JSON.stringify(request.body)).toBe(200);
+      const answer = response();
+      await respondToBookingReschedule({ user: { _id: customer }, params: { bookingId: String(bookingId) }, body: { action: 'accept' } } as any, answer);
+      expect(answer.statusCode, JSON.stringify(answer.body)).toBe(200);
+      return Booking.findById(bookingId).lean() as any;
+    };
+
+    // Carried: the preparation set at schedule selection survives the move.
+    const booking = await acceptedQuoteBooking();
+    const res = response();
+    await setBookingSchedule({ user: { _id: customer }, params: { bookingId: String(booking._id) }, body: { scheduledStartDate: '2027-01-06' } } as any, res);
+    expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
+    await Booking.updateOne({ _id: booking._id }, { $set: { status: 'booked', 'payment.status': 'completed' } });
+    const moved = await reschedule(booking._id, '2027-01-13');
+    expect(new Date(moved.scheduledStartDate).toISOString().slice(0, 10)).toBe('2027-01-12');
+    expect(moved.preparationSchedule.resources.map(String)).toEqual([String(planner)]);
+    expect(new Date(moved.preparationSchedule.endDate).toISOString()).toBe('2027-01-05T23:00:00.000Z');
+
+    // Recomputed: a paid booking scheduled before preparation windows existed.
+    const legacy = await acceptedQuoteBooking();
+    const legacyRes = response();
+    await setBookingSchedule({ user: { _id: customer }, params: { bookingId: String(legacy._id) }, body: { scheduledStartDate: '2027-01-20' } } as any, legacyRes);
+    expect(legacyRes.statusCode, JSON.stringify(legacyRes.body)).toBe(200);
+    await Booking.updateOne({ _id: legacy._id }, { $set: { status: 'booked', 'payment.status': 'completed' }, $unset: { preparationSchedule: 1 } });
+    const legacyMoved = await reschedule(legacy._id, '2027-01-27');
+    expect(legacyMoved.preparationSchedule.resources.map(String)).toEqual([String(planner)]);
+    expect(new Date(legacyMoved.preparationSchedule.endDate).getTime()).toBeLessThanOrEqual(new Date(legacyMoved.scheduledStartDate).getTime());
+    expect((await buildBookingBlockedRanges(planner, { includePreparation: true })).filter((range) => range.reason === 'preparation')).toHaveLength(2);
   });
 
   it('lets preparations overlap and keeps the planning team bookable during a preparation', async () => {
