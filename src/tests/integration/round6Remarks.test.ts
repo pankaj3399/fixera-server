@@ -385,12 +385,41 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
       stripeMocks.intentSearch.mockRejectedValue(Object.assign(new Error('search is not available'), { statusCode: 400 }));
     }
     // Before: the milestone was reopened and the customer asked to pay again.
-    expect(await reconcileMilestonePayments(String(id))).toMatchObject({ recorded: [1], reopened: [], unresolved: [] });
+    // Without the search the row still records it, and the UI is told the
+    // check was incomplete.
+    expect(await reconcileMilestonePayments(String(id))).toEqual({ recorded: [1], reopened: [], unresolved: [], currentIntentSettled: false,
+      ...(source === 'row' ? { retryRecommended: true, retryReason: 'stripe_search_unavailable' } : { retryRecommended: false }) });
     expect(stripeMocks.intentCancel).not.toHaveBeenCalled();
     const stored: any = await Booking.findById(id).select('+paymentDiscountLedger').lean();
     expect(stored.milestonePayments[1]).toMatchObject({ status: 'paid', paidStripePaymentIntentId: 'pi_paid' });
     expect(stored.paymentDiscountLedger.map((entry: any) => [entry.paymentIntentId, entry.milestoneIndex])).toEqual([['pi_v0', 0], ['pi_paid', 1]]);
     expect(await Payment.findOne({ booking: id, milestoneIndex: 1 }).lean()).toMatchObject({ status: 'authorized', stripePaymentIntentId: 'pi_paid' });
+  });
+
+  it('E: while Stripe search is unavailable a milestone is never reopened and the recheck asks for a retry', async () => {
+    const id = await seedMilestoneBooking([
+      firstMilestonePaid,
+      { status: 'paid', workStatus: 'in_progress', paidAt: new Date(), stripePaymentIntentId: 'pi_unpaid' },
+      {},
+    ], currentIsFirst);
+    await milestoneRow(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await milestoneRow(id, 1, { status: 'pending', stripePaymentIntentId: 'pi_unpaid', discount: { originalAmount: 550, totalDiscount: 0 } });
+    await Booking.updateOne({ _id: id }, { $push: { paymentDiscountLedger: firstLedgerEntry } } as any);
+    stripeIntents(id, [
+      { id: 'pi_v0', status: 'succeeded', metadata: { milestoneIndex: '0' } },
+      { id: 'pi_unpaid', status: 'requires_payment_method', metadata: { milestoneIndex: '1' } },
+    ]);
+    stripeMocks.intentSearch.mockRejectedValue(Object.assign(new Error('search is not available'), { statusCode: 400 }));
+    // Before: reopened [1] (a paid replacement only the search finds would
+    // have been charged again) and a plain success.
+    expect(await reconcileMilestonePayments(String(id))).toEqual({ recorded: [], reopened: [], unresolved: [1],
+      currentIntentSettled: false, retryRecommended: true, retryReason: 'stripe_search_unavailable' });
+    expect(stripeMocks.intentCancel).not.toHaveBeenCalled();
+    const stored: any = await Booking.findById(id).lean();
+    expect(stored.milestonePayments[1].status).toBe('paid');
+    // The search is back and finds nothing: now it is reopened.
+    stripeMocks.intentSearch.mockResolvedValue({ data: [] });
+    expect(await reconcileMilestonePayments(String(id))).toMatchObject({ reopened: [1], unresolved: [], retryRecommended: false });
   });
 
   it('E: an extra-cost charge Stripe lists for the booking is never taken for a milestone', async () => {

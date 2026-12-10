@@ -50,6 +50,13 @@ export type MilestoneReconcileOutcome = {
   unresolved: number[];
   /** The current checkout succeeded on Stripe and is now applied. */
   currentIntentSettled: boolean;
+  /**
+   * Round 6 E: Stripe's PaymentIntent search was unavailable, so a paid
+   * checkout only Stripe knows about may have been missed (and no milestone
+   * was reopened). The other sources were still used; run the check again.
+   */
+  retryRecommended: boolean;
+  retryReason?: 'stripe_search_unavailable';
 };
 
 type StripeIntent = {
@@ -417,20 +424,20 @@ const recordMilestoneRowFromLedger = async (booking: any, index: number, entry: 
  * version) or lag about a minute behind; the recheck then works from the
  * other sources.
  */
-const searchSucceededIntents = async (bookingId: string): Promise<StripeIntent[]> => {
+const searchSucceededIntents = async (bookingId: string): Promise<{ intents: StripeIntent[]; available: boolean }> => {
   const api: any = stripe.paymentIntents;
-  if (typeof api?.search !== 'function' || !mongoose.Types.ObjectId.isValid(bookingId)) return [];
+  if (typeof api?.search !== 'function' || !mongoose.Types.ObjectId.isValid(bookingId)) return { intents: [], available: false };
   try {
     const result: any = await api.search({ query: `metadata['bookingId']:'${bookingId}' AND status:'succeeded'`, limit: 100 });
-    return Array.isArray(result?.data) ? result.data : [];
+    return { intents: Array.isArray(result?.data) ? result.data : [], available: true };
   } catch (error: any) {
     console.warn(`[RECONCILE] Booking ${bookingId}: PaymentIntent search failed:`, error?.message || error);
-    return [];
+    return { intents: [], available: false };
   }
 };
 
 /** Succeeded intents of this booking that Stripe holds but no milestone records. */
-const unappliedSucceededIntents = async (booking: any, rows: any[]): Promise<StripeIntent[]> => {
+const unappliedSucceededIntents = async (booking: any, rows: any[]): Promise<{ intents: StripeIntent[]; searchAvailable: boolean }> => {
   const items: any[] = await StripeEvent.find({
     'reconciliation.required': true,
     'reconciliation.resolvedAt': null,
@@ -463,12 +470,17 @@ const unappliedSucceededIntents = async (booking: any, rows: any[]): Promise<Str
     if (!intentId || seen.has(intentId) || applied.has(intentId)) continue;
     keep(await retrieveIntent(intentId));
   }
-  for (const intent of await searchSucceededIntents(String(booking._id))) keep(intent);
-  return intents;
+  const search = await searchSucceededIntents(String(booking._id));
+  for (const intent of search.intents) keep(intent);
+  return { intents, searchAvailable: search.available };
 };
 
 export const reconcileMilestonePayments = async (bookingId: string): Promise<MilestoneReconcileOutcome> => {
-  const outcome: MilestoneReconcileOutcome = { recorded: [], reopened: [], unresolved: [], currentIntentSettled: false };
+  const outcome: MilestoneReconcileOutcome = { recorded: [], reopened: [], unresolved: [], currentIntentSettled: false, retryRecommended: false };
+  const searchUnavailable = () => {
+    outcome.retryRecommended = true;
+    outcome.retryReason = 'stripe_search_unavailable';
+  };
   if (!mongoose.Types.ObjectId.isValid(String(bookingId))) return outcome;
   let booking: any = await Booking.findById(bookingId).select('+paymentDiscountLedger').lean();
   if (!booking) return outcome;
@@ -497,7 +509,9 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
       // Same amount AND the same milestone (or a whole-booking checkout for
       // a booking without milestones); the current checkout is cancelled
       // only once such a match is confirmed.
-      const paid = (await unappliedSucceededIntents(booking, rows))
+      const found = await unappliedSucceededIntents(booking, rows);
+      if (!found.searchAvailable) searchUnavailable();
+      const paid = found.intents
         .filter((candidate) => Number.isFinite(expected) && Math.abs(intentAmount(candidate) - expected) < 0.01)
         .filter((candidate) => intentMilestoneIndex(candidate) === currentMilestone);
       if (paid.length === 1) {
@@ -536,7 +550,8 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
   if (!milestones.length) return outcome;
 
   const rows: any[] = await Payment.find({ booking: booking._id, milestoneIndex: { $ne: null } }).lean();
-  const orphans = await unappliedSucceededIntents(booking, rows);
+  const { intents: orphans, searchAvailable } = await unappliedSucceededIntents(booking, rows);
+  if (!searchAvailable) searchUnavailable();
 
   const belongsHere = (intent: StripeIntent | null, index: number): intent is StripeIntent =>
     Boolean(intent && intent.status === 'succeeded' && intent.metadata?.bookingId === String(booking._id)
@@ -701,8 +716,10 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
       outcome.recorded.push(index);
       continue;
     }
+    // Round 6 E: never reopen while Stripe's search was unavailable: a paid
+    // replacement checkout only the search finds would be charged again.
     if (ownIntent && ['requires_payment_method', 'canceled', 'requires_confirmation', 'requires_action'].includes(ownIntent.status)
-      && orphans.length === 0) {
+      && orphans.length === 0 && searchAvailable) {
       // Marked paid but never charged. QA1 N6: the never-paid intent must not
       // stay payable next to the new checkout of the reopened milestone, so
       // it is reopened only once Stripe confirms the cancellation (only then

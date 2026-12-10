@@ -36,7 +36,9 @@ const stripeMocks = vi.hoisted(() => ({
 
 vi.mock('../../services/stripe', () => ({
   stripe: {
-    paymentIntents: { create: vi.fn(), retrieve: stripeMocks.intentRetrieve, cancel: stripeMocks.intentCancel, update: vi.fn() },
+    paymentIntents: { create: vi.fn(), retrieve: stripeMocks.intentRetrieve, cancel: stripeMocks.intentCancel, update: vi.fn(),
+      // Stripe's search (round 6 E: without it nothing is reopened).
+      search: vi.fn(async () => ({ data: [] })) },
     charges: { retrieve: stripeMocks.chargeRetrieve },
     balanceTransactions: { retrieve: stripeMocks.balanceRetrieve },
     transfers: { create: stripeMocks.transferCreate, createReversal: vi.fn() },
