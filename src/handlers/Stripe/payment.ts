@@ -2960,6 +2960,28 @@ const executeRefundLocked = async (
     } else if (!priorProviderRefund) {
       booking.payment.refundSource = 'platform';
     }
+    // Round 6 A follow-up: part of the payout may have come from the
+    // platform balance (a separate top-up transfer). The refund reverses it
+    // in the same proportion as the main transfer, so the professional never
+    // keeps more than the share left after the refund.
+    const topUpId = booking.payment.balanceTopUpTransferId;
+    const topUpAmount = Math.max(0, Number(booking.payment.balanceTopUpAmount) || 0);
+    const topUpLeft = topUpAmount - Math.max(0, Number(booking.payment.balanceTopUpReversedAmount) || 0);
+    if (topUpId && topUpLeft > 0 && !priorProviderRefund && totalWithVat > 0) {
+      const share = normalizedAmount && normalizedAmount < totalWithVat ? normalizedAmount / totalWithVat : 1;
+      const reverse = Math.min(topUpLeft, Math.max(1, Math.round(topUpAmount * share)));
+      try {
+        await stripe.transfers.createReversal(topUpId, {
+          amount: reverse,
+          metadata: { reason: reason || '', bookingId: booking._id.toString(), refundId: refund.id },
+        }, { idempotencyKey: `top-up-reversal:${booking._id}:${refund.id}` });
+        booking.payment.balanceTopUpReversedAmount = (Number(booking.payment.balanceTopUpReversedAmount) || 0) + reverse;
+      } catch (error: any) {
+        console.error('Payout top-up reversal failed:', error?.message || error);
+        booking.payment.refundNotes = [booking.payment.refundNotes, 'Platform-funded payout part not reversed; reverse it in Stripe']
+          .filter(Boolean).join('. ');
+      }
+    }
 
     booking.payment.status =
       (normalizedAmount && normalizedAmount < remainingRefundable) || opts.keepPartial ? 'partially_refunded' : 'refunded';

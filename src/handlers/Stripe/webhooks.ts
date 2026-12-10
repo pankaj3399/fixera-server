@@ -1414,7 +1414,18 @@ async function handleDisputeClosed(dispute: Stripe.Dispute) {
 /**
  * Handle transfer.created event
  */
+/**
+ * Round 6 A: the platform-funded part of a payout is its own transfer,
+ * recorded on the booking (or milestone) when it is created. Its webhooks
+ * must never stand in for the payout transfer: a created top-up would
+ * overwrite the payout transfer id, and a reversed one (a later refund
+ * reverses it pro rata) would mark the whole payout failed.
+ */
+const isPayoutTopUp = (transfer: Stripe.Transfer): boolean =>
+  ['payout_balance_top_up', 'milestone_payout_top_up'].includes(String(transfer.metadata?.type || ''));
+
 async function handleTransferCreated(transfer: Stripe.Transfer) {
+  if (isPayoutTopUp(transfer)) return;
   const bookingId = transfer.metadata.bookingId;
   const sourceTransaction = typeof transfer.source_transaction === 'string' ? transfer.source_transaction : undefined;
   const booking = bookingId
@@ -1488,6 +1499,10 @@ async function handleTransferCreated(transfer: Stripe.Transfer) {
  * Handle transfer.reversed event
  */
 async function handleTransferReversed(transfer: Stripe.Transfer, failureKind: 'reversed' | 'failed' = 'reversed') {
+  if (isPayoutTopUp(transfer)) {
+    console.warn(`Payout top-up transfer ${transfer.id} ${failureKind} for booking ${transfer.metadata?.bookingId}`);
+    return;
+  }
   const bookingId = transfer.metadata.bookingId;
   const sourceTransaction = typeof transfer.source_transaction === 'string' ? transfer.source_transaction : undefined;
   const booking = bookingId

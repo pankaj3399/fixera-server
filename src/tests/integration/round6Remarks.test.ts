@@ -33,6 +33,8 @@ const stripeMocks = vi.hoisted(() => ({
   balanceRetrieve: vi.fn(),
   transferCreate: vi.fn(),
   refundCreate: vi.fn(),
+  transferReversal: vi.fn(),
+  constructEvent: vi.fn(),
   supplierVat: { rate: 0, reverseCharge: true } as { rate: number; reverseCharge: boolean },
 }));
 
@@ -41,9 +43,9 @@ vi.mock('../../services/stripe', () => ({
     paymentIntents: { create: stripeMocks.intentCreate, retrieve: stripeMocks.intentRetrieve, cancel: stripeMocks.intentCancel, update: vi.fn(), search: stripeMocks.intentSearch },
     charges: { retrieve: stripeMocks.chargeRetrieve },
     balanceTransactions: { retrieve: stripeMocks.balanceRetrieve },
-    transfers: { create: stripeMocks.transferCreate, createReversal: vi.fn() },
+    transfers: { create: stripeMocks.transferCreate, createReversal: stripeMocks.transferReversal },
     refunds: { create: stripeMocks.refundCreate, list: vi.fn(async () => ({ data: [], has_more: false })) },
-    webhooks: { constructEvent: vi.fn() },
+    webhooks: { constructEvent: stripeMocks.constructEvent },
   },
   STRIPE_CONFIG: {
     environment: 'test',
@@ -74,10 +76,10 @@ import User from '../../models/user';
 import PlatformSettings from '../../models/platformSettings';
 import StripeEvent from '../../models/stripeEvent';
 import CancellationRequest from '../../models/cancellationRequest';
-import { captureAndTransferPayment, confirmPayment, createPaymentIntent } from '../../handlers/Stripe/payment';
+import { captureAndTransferPayment, confirmPayment, createPaymentIntent, executeRefund } from '../../handlers/Stripe/payment';
 import { payOutPartialRefundRemainder } from '../../utils/refundFinalization';
 import { reconcileMilestonePayments, unrecordedPaidMilestones } from '../../utils/milestonePaymentReconcile';
-import { settleSucceededPaymentIntent } from '../../handlers/Stripe/webhooks';
+import { handleWebhook, settleSucceededPaymentIntent } from '../../handlers/Stripe/webhooks';
 import {
   customerRespondToCounterOffer,
   maxRefundOffer,
@@ -429,5 +431,37 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     const summary = (await loadMilestonePayoutSummaries([id])).get(String(id));
     // 200 - 30.58 (Voorschot) + 300 - 300 (Phase 1 refunded in full). Before: no current payout, only 500.
     expect(summary).toMatchObject({ payout: 500, currentPayout: 169.42 });
+  });
+  // ── A follow-up: a later refund reverses the platform-funded part too ──────
+  it('A: a refund after the split payout reverses the top-up in the same proportion as the main transfer', async () => {
+    const id = await seedOverCharge();
+    stripeMocks.chargeRetrieve.mockResolvedValue(refundedCharge());
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: true });
+    // tr_1: 75.00 from the platform balance, tr_2: 200.00 from the charge.
+    stripeMocks.refundCreate.mockResolvedValue({ id: 're_later', amount: 5000, status: 'succeeded', created: Math.floor(Date.now() / 1000) });
+    stripeMocks.transferReversal.mockImplementation(async (transferId: string, params: any) => ({ id: `trr_${transferId}`, amount: params.amount }));
+    await executeRefund(String(id), { amount: 50, reason: 'Later refund' });
+    // 50 of the 300 charged: 1/6 of each transfer. Before: only tr_2 (33.33)
+    // was reversed and the professional kept the whole 75.00 top-up.
+    expect(stripeMocks.transferReversal.mock.calls.map(([transferId, params]) => [transferId, params.amount])).toEqual([['tr_2', 3333], ['tr_1', 1250]]);
+    const stored: any = await Booking.findById(id).lean();
+    expect(stored.payment).toMatchObject({ balanceTopUpReversedAmount: 1250, refundAmount: 150 });
+  });
+
+  it('A: the webhooks of a top-up transfer never replace or fail the payout transfer', async () => {
+    const id = await seedOverCharge();
+    stripeMocks.chargeRetrieve.mockResolvedValue(refundedCharge());
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: true });
+    const hook = async (type: string) => {
+      stripeMocks.constructEvent.mockReturnValue({ id: `evt_${new Types.ObjectId()}`, type, created: Math.floor(Date.now() / 1000),
+        data: { object: { id: 'tr_1', amount: 7500, currency: 'eur', metadata: { bookingId: String(id), type: 'payout_balance_top_up' } } } });
+      const res: any = response(); res.send = function (body: unknown) { this.body = body; return this; };
+      await handleWebhook({ headers: { 'stripe-signature': 'sig' }, body: Buffer.from('{}') } as any, res);
+    };
+    await hook('transfer.created');
+    await hook('transfer.reversed');
+    const stored: any = await Booking.findById(id).lean();
+    // Before: stripeTransferId became tr_1, then the payout was marked failed.
+    expect(stored.payment).toMatchObject({ stripeTransferId: 'tr_2', transferStatus: 'succeeded' });
   });
 });
