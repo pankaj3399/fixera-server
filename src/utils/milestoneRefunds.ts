@@ -46,6 +46,32 @@ const withVat = (net: number, rate: number): number => money(Math.max(0, net) * 
 const paidIntentOf = (milestone: any): string =>
   String(milestone?.paidStripePaymentIntentId || milestone?.stripePaymentIntentId || '');
 
+const SETTLED_ROW = ['authorized', 'completed', 'partially_refunded'];
+
+const isCurrentCheckout = (booking: any, milestone: any, index: number): boolean => {
+  const payment = booking?.payment || {};
+  const intentId = paidIntentOf(milestone);
+  return Number.isInteger(payment.milestoneIndex)
+    ? payment.milestoneIndex === index
+    : Boolean(intentId) && intentId === String(payment.stripePaymentIntentId || '');
+};
+
+/**
+ * Paid earlier milestones, not paid out, whose charge has no recorded
+ * Payment row (so they cannot be refunded yet).
+ */
+export const earlierMilestonesWithoutChargeRow = (booking: any, rows: any[]): number[] =>
+  (Array.isArray(booking?.milestonePayments) ? booking.milestonePayments : [])
+    .map((milestone: any, index: number) => {
+      if (milestone?.status !== 'paid' || isCurrentCheckout(booking, milestone, index)) return -1;
+      if (milestone.payoutTransferId && !milestone.payoutReversedAt) return -1;
+      const intentId = paidIntentOf(milestone);
+      const row = rows.find((candidate) => intentId && candidate.stripePaymentIntentId === intentId)
+        || rows.find((candidate) => Number(candidate.milestoneIndex) === index);
+      return row && SETTLED_ROW.includes(String(row.status)) ? -1 : index;
+    })
+    .filter((index: number) => index >= 0);
+
 /**
  * The refundable part of every paid milestone. `ledger` and `rows` are the
  * booking's per-payment ledger and milestone Payment rows; without them (a
@@ -68,9 +94,7 @@ export const milestoneRefundCharges = (
   milestones.forEach((milestone: any, index: number) => {
     if (milestone?.status !== 'paid') return;
     const intentId = paidIntentOf(milestone);
-    const isCurrent = Number.isInteger(payment.milestoneIndex)
-      ? payment.milestoneIndex === index
-      : Boolean(intentId) && intentId === currentIntent;
+    const isCurrent = isCurrentCheckout(booking, milestone, index);
     if (isCurrent) {
       if (!currentSettled) return;
       const net = finite(payment.professionalPayout);
@@ -87,7 +111,7 @@ export const milestoneRefundCharges = (
       || ledger?.find((candidate) => Number(candidate.milestoneIndex) === index);
     // A refund is recorded on the milestone's Payment row (the invoices read
     // it there): without a recorded charge row it cannot be refunded here.
-    if (rows && !(row && ['authorized', 'completed', 'partially_refunded'].includes(String(row.status)))) return;
+    if (rows && !(row && SETTLED_ROW.includes(String(row.status)))) return;
     const recorded = row || entry;
     const rate = chargeVatRate(recorded, currentRate);
     const net = finite(recorded?.professionalPayout ?? entry?.professionalPayout);
@@ -101,13 +125,28 @@ export const milestoneRefundCharges = (
   return charges;
 };
 
+const loadRefundSources = (booking: any) => Promise.all([
+  Booking.findById(booking._id).select('+paymentDiscountLedger').lean(),
+  Payment.find({ booking: booking._id, milestoneIndex: { $ne: null } })
+    .select('milestoneIndex status stripePaymentIntentId professionalPayout totalWithVat netAmount vatAmount vatRate reverseCharge')
+    .lean(),
+]);
+
 export const loadMilestoneRefundCharges = async (booking: any, currentChargeLeft: number): Promise<MilestoneRefundCharge[]> => {
-  const [ledgerDoc, rows] = await Promise.all([
-    Booking.findById(booking._id).select('+paymentDiscountLedger').lean(),
-    Payment.find({ booking: booking._id, milestoneIndex: { $ne: null } })
-      .select('milestoneIndex status stripePaymentIntentId professionalPayout totalWithVat netAmount vatAmount vatRate reverseCharge')
-      .lean(),
-  ]);
+  let [ledgerDoc, rows] = await loadRefundSources(booking);
+  // Round 6 F: a paid earlier milestone whose charge was never recorded on
+  // its row used to need a manual "Recheck payment" before it counted. The
+  // reconciliation records it here once Stripe confirms the charge; anything
+  // it cannot confirm stays out of the refund.
+  if (earlierMilestonesWithoutChargeRow(booking, rows as any[]).length) {
+    try {
+      const { reconcileMilestonePayments } = await import('./milestonePaymentReconcile');
+      const outcome = await reconcileMilestonePayments(String(booking._id));
+      if (outcome.recorded.length) [ledgerDoc, rows] = await loadRefundSources(booking);
+    } catch (error: any) {
+      console.warn(`[REFUND] Booking ${booking._id}: could not reconcile the earlier milestone charges:`, error?.message || error);
+    }
+  }
   const ledger: any[] = Array.isArray((ledgerDoc as any)?.paymentDiscountLedger) ? (ledgerDoc as any).paymentDiscountLedger : [];
   return milestoneRefundCharges(booking, currentChargeLeft, ledger, rows as any[]);
 };

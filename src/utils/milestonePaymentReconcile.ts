@@ -364,6 +364,51 @@ const recordMilestoneCharge = async (bookingId: any, index: number, intent: Stri
   return true;
 };
 
+/** Round 6 F: the Payment row of a milestone charge only the ledger records. */
+const recordMilestoneRowFromLedger = async (booking: any, index: number, entry: any, intent: StripeIntent): Promise<boolean> => {
+  const now = new Date();
+  const chargeId = chargeIdOf(intent);
+  const discountKeys = ['originalAmount', 'loyaltyAmount', 'repeatBuyerAmount', 'pointsDiscountAmount',
+    'codeDiscountAmount', 'referralDiscountAmount', 'totalDiscount'];
+  const discount = Object.fromEntries(discountKeys
+    .filter((key) => entry[key] != null && Number.isFinite(Number(entry[key])))
+    .map((key) => [key, Number(entry[key])]));
+  const net = Number(entry.netAmount);
+  const row: Record<string, any> = {
+    booking: booking._id,
+    bookingNumber: booking.bookingNumber,
+    customer: booking.customer?._id || booking.customer,
+    ...(booking.professional ? { professional: booking.professional?._id || booking.professional } : {}),
+    milestoneIndex: index,
+    ...(booking.milestonePayments?.[index]?.title ? { milestoneTitle: String(booking.milestonePayments[index].title).slice(0, 200) } : {}),
+    status: 'authorized',
+    method: 'card',
+    currency: str(entry.currency) || String(intent.currency || booking.payment?.currency || 'EUR').toUpperCase(),
+    amount: Number.isFinite(net) ? net : Number(entry.totalWithVat),
+    ...Object.fromEntries(['netAmount', 'vatAmount', 'vatRate', 'totalWithVat', 'platformCommission', 'professionalPayout']
+      .filter((key) => entry[key] != null && Number.isFinite(Number(entry[key])))
+      .map((key) => [key, Number(entry[key])])),
+    ...(typeof entry.reverseCharge === 'boolean' ? { reverseCharge: entry.reverseCharge } : {}),
+    ...(Object.keys(discount).length ? { discount } : {}),
+    stripePaymentIntentId: intent.id,
+    ...(chargeId ? { stripeChargeId: chargeId } : {}),
+    authorizedAt: now,
+    capturedAt: now,
+  };
+  try {
+    const result = await Payment.updateOne(
+      { booking: booking._id, milestoneIndex: index },
+      { $setOnInsert: row },
+      { upsert: true },
+    );
+    return result.upsertedCount === 1;
+  } catch (error: any) {
+    // Another row already holds this intent: an operator decides.
+    console.error(`[RECONCILE] Booking ${booking._id} milestone ${index}: could not record the row of intent ${intent.id}:`, error?.message || error);
+    return false;
+  }
+};
+
 /**
  * Round 6 E: succeeded intents Stripe tags with this booking. A paid
  * checkout whose webhook never arrived (and whose booking was then pointed at
@@ -530,6 +575,19 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
           }
         }
       }
+    }
+    if (milestoneChargeRecorded(booking, rows, index)
+      && !rows.some((candidate) => Number(candidate.milestoneIndex) === index)) {
+      // Round 6 F: the ledger records this milestone's charge but it has no
+      // Payment row at all, so a refund (and the invoices) could not find the
+      // charge. Write the row from the ledger entry once Stripe confirms it.
+      const entry = ledgerEntries.filter((candidate) => Number(candidate?.milestoneIndex) === index && Number(candidate?.totalWithVat) > 0).pop();
+      const intentId = str(entry?.paymentIntentId) || ownIntentId;
+      const paid = intentId ? await retrieveIntent(intentId) : null;
+      const created = belongsHere(paid, index) && Math.abs(intentAmount(paid) - Number(entry?.totalWithVat)) < 0.01
+        && await recordMilestoneRowFromLedger(booking, index, entry, paid);
+      outcome[created ? 'recorded' : 'unresolved'].push(index);
+      continue;
     }
     if (milestoneChargeRecorded(booking, rows, index)) {
       // The Payment row may have been settled with another (adopted) intent

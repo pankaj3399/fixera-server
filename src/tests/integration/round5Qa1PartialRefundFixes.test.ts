@@ -81,6 +81,7 @@ import StripeEvent from '../../models/stripeEvent';
 import { ensureBookingInvoiceArtifacts } from '../../services/invoiceArtifacts';
 import {
   customerRespondToCounterOffer,
+  loadMaxRefundOffer,
   maxRefundOffer,
   professionalRespondToCancellation,
 } from '../../handlers/Booking/refundNegotiation';
@@ -590,6 +591,43 @@ describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mo
     expect(stripeMocks.refundCreate.mock.calls.map(([params]) => params.payment_intent)).toEqual(['pi_p1', 'pi_v0', 'pi_v0']);
     request = await CancellationRequest.findOne({ booking: id }).lean();
     expect(request).toMatchObject({ status: 'approved', refundAmount: 605 });
+  });
+
+  it('round 6 F: a paid Voorschot whose charge has no Payment row is recorded from Stripe and becomes refundable', async () => {
+    const id = await seedQa1Milestones();
+    charges.ch_v0 = stripeCharge('ch_v0', { amount: 24200 });
+    charges.ch_p1 = stripeCharge('ch_p1', { amount: 36300 });
+    // Only the ledger records the Voorschot's charge; its Payment row is missing.
+    await Payment.collection.deleteOne({ booking: id, milestoneIndex: 0 });
+    await Booking.collection.updateOne({ _id: id }, { $push: { paymentDiscountLedger: {
+      paymentIntentId: 'pi_v0', milestoneIndex: 0, currency: 'EUR', netAmount: 200, vatAmount: 42, vatRate: 21, totalWithVat: 242,
+      platformCommission: 0, professionalPayout: 200, reverseCharge: false, originalAmount: 200, totalDiscount: 0, recordedAt: new Date(),
+    } } } as any);
+    stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => ({
+      id: intentId, status: 'succeeded', amount: intentId === 'pi_v0' ? 24200 : 36300, currency: 'eur',
+      latest_charge: intentId === 'pi_v0' ? 'ch_v0' : 'ch_p1',
+      metadata: { bookingId: String(id), milestoneIndex: intentId === 'pi_v0' ? '0' : '1' },
+    }));
+    // Before: 363 (Phase 1 only) until someone pressed "Recheck payment".
+    expect(await loadMaxRefundOffer(await Booking.findById(id))).toBe(605);
+    const row: any = await Payment.findOne({ booking: id, milestoneIndex: 0 }).lean();
+    expect(row).toMatchObject({ status: 'authorized', stripePaymentIntentId: 'pi_v0', stripeChargeId: 'ch_v0',
+      netAmount: 200, vatAmount: 42, totalWithVat: 242, professionalPayout: 200, milestoneTitle: 'Voorschot' });
+  });
+
+  it('round 6 F: a Voorschot charge Stripe does not confirm stays out of the refund', async () => {
+    const id = await seedQa1Milestones();
+    charges.ch_p1 = stripeCharge('ch_p1', { amount: 36300 });
+    await Payment.collection.deleteOne({ booking: id, milestoneIndex: 0 });
+    await Booking.collection.updateOne({ _id: id }, { $push: { paymentDiscountLedger: {
+      paymentIntentId: 'pi_v0', milestoneIndex: 0, netAmount: 200, vatAmount: 42, totalWithVat: 242, professionalPayout: 200, recordedAt: new Date(),
+    } } } as any);
+    stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => ({
+      id: intentId, status: intentId === 'pi_v0' ? 'requires_payment_method' : 'succeeded', amount: 24200, currency: 'eur',
+      latest_charge: 'ch_p1', metadata: { bookingId: String(id) },
+    }));
+    expect(await loadMaxRefundOffer(await Booking.findById(id))).toBe(363);
+    expect(await Payment.exists({ booking: id, milestoneIndex: 0 })).toBeNull();
   });
 
   it('F3: reverse charge (BK-150) is unchanged: max 375, refund 250, the professional keeps 125', async () => {
