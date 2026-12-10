@@ -30,6 +30,7 @@ import { completeQuoteFirstPossibleStart, computeQuoteFirstPossibleStartBounded 
 import { waitUntil } from '@vercel/functions';
 import { captureBookingSnapshotIfMissing, loadVatQuestionDefinitions } from '../../utils/bookingDetails/capture';
 import { withAnonymizationWriteFence } from '../../utils/support/accountGuard';
+import { releaseIntakeCalendar } from '../../utils/support/bookingCalendar';
 import { UserFacingError } from '../../utils/appErrors';
 import {
   isAnonymizedAccount,
@@ -685,6 +686,11 @@ export const respondToRFQ = async (req: Request, res: Response) => {
     if (!rejectedBooking) {
       return res.status(400).json({ success: false, error: { code: 'INVALID_STATUS', message: 'RFQ can only be responded to when status is rfq' } });
     }
+    // The rejected RFQ frees its renovation intake slot (a failure here is
+    // harmless: the next writer on those keys prunes released intakes).
+    await releaseIntakeCalendar(booking._id).catch((releaseError) => {
+      console.error('Failed to release the rejected RFQ intake:', releaseError?.name || typeof releaseError);
+    });
 
     try {
       const customerId = customer._id?.toString?.() || customer.id;

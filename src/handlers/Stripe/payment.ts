@@ -61,6 +61,7 @@ import { notifyBookingPaymentConfirmed } from '../../utils/notifications/booking
 import CheckoutSession from '../../models/checkoutSession';
 import { findOpenCheckoutForCustomer, hydrateCheckoutBooking, persistCheckoutPayment } from '../../utils/checkoutSession';
 import { CHECKOUT_SLOT_UNAVAILABLE_MESSAGE, promoteCheckoutSession } from './checkoutPromotion';
+import { settlePaidScheduleHoldSafely } from '../../utils/scheduleHoldSettlement';
 
 const extractParticipantIds = (booking: any, professionalOverride?: any) => {
   const customerId = (booking.customer as any)?._id || booking.customer;
@@ -1356,6 +1357,11 @@ export const confirmPayment = async (req: Request, res: Response) => {
         };
       }
       const updated = await Booking.findOneAndUpdate(milestoneFilter, updateOperation, { new: true });
+      if (updated && flipsToBooked && (updated as any).scheduleHoldExpiresAt) {
+        // Paid after the one-hour start date hold ran out: claim the dates
+        // again, or ask for a new start date when someone else took them.
+        await settlePaidScheduleHoldSafely(updated._id);
+      }
       if (!updated && flipsToBooked) {
         // Another writer (usually the webhook) already flipped the status.
         // Still persist the payment fields without appending a second history row.

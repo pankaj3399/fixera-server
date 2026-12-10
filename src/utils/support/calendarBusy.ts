@@ -5,6 +5,7 @@ import SupportTicket from "../../models/supportTicket";
 import User from "../../models/user";
 import { SUPPORT_MEETING_DURATION_MINUTES } from "../../constants/support";
 import { meetingIntervalInTimeZone, resolveStoredCalendarTimeZone } from "./availability";
+import { INTAKE_RELEASED_STATUSES, intakeBlockedInterval } from "../renovationPlanning";
 
 export interface SharedCalendarInterval {
   start: number;
@@ -12,7 +13,7 @@ export interface SharedCalendarInterval {
 }
 
 export interface SharedCalendarBusySource extends SharedCalendarInterval {
-  source: "support" | "meeting" | "meeting_request";
+  source: "support" | "meeting" | "meeting_request" | "intake";
   id: string;
   userId: string;
 }
@@ -26,6 +27,8 @@ export interface SharedCalendarBusyOptions {
   excludeSupportTicketId?: string;
   excludeMeetingId?: string;
   excludeMeetingRequestId?: string;
+  /** The booking being planned: its own renovation intake never conflicts with it. */
+  excludeBookingId?: string;
   /**
    * Optional window: callers that only need overlaps around a moment should
    * pass it so the loader does not scan every meeting ever scheduled.
@@ -221,6 +224,35 @@ export async function loadSharedCalendarBusy(
     const end = start +
       (Number(request.durationMinutes) || SUPPORT_MEETING_DURATION_MINUTES) * 60 * 1000;
     pushUnique(byUser, sources, ownerId, "meeting_request", String(request._id), start, end);
+  }
+
+  // Renovation RFQ intakes block the intake team (intake + intake buffer)
+  // from the moment the RFQ is submitted until the RFQ is cancelled.
+  // Loaded lazily: the booking model pulls in the Stripe client at import time.
+  const { default: Booking } = await import("../../models/booking");
+  const intakeFilter: Record<string, unknown> = {
+    "intakeSchedule.resources": { $in: variants },
+    "intakeSchedule.startDate": { $ne: null },
+    status: { $nin: [...INTAKE_RELEASED_STATUSES] },
+  };
+  if (options.excludeBookingId && Types.ObjectId.isValid(options.excludeBookingId)) {
+    intakeFilter._id = { $ne: new Types.ObjectId(options.excludeBookingId) };
+  }
+  if (options.from || options.to) {
+    const window: Record<string, Date> = {};
+    if (options.from) window.$gte = new Date(options.from.getTime() - 31 * 24 * 60 * 60 * 1000);
+    if (options.to) window.$lte = options.to;
+    intakeFilter["intakeSchedule.startDate"] = window;
+  }
+  const intakes = await Booking.find(intakeFilter).select("intakeSchedule").lean();
+  for (const booking of intakes as Array<{ _id: unknown; intakeSchedule?: { resources?: unknown[] } }>) {
+    const interval = intakeBlockedInterval(booking.intakeSchedule);
+    if (!interval) continue;
+    for (const resource of booking.intakeSchedule?.resources || []) {
+      const resourceId = String(resource);
+      if (!ids.includes(resourceId)) continue;
+      pushUnique(byUser, sources, resourceId, "intake", String(booking._id), interval.start.getTime(), interval.end.getTime());
+    }
   }
 
   return { byUser, sources };

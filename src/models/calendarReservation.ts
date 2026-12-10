@@ -1,6 +1,6 @@
 import { Schema, model, Document, Types } from "mongoose";
 
-export type CalendarReservationSource = "support" | "meeting" | "meeting_request" | "booking";
+export type CalendarReservationSource = "support" | "meeting" | "meeting_request" | "booking" | "intake";
 
 /**
  * Shared unique reservation keys for every calendar writer that can occupy an
@@ -18,6 +18,11 @@ export interface ICalendarReservation extends Document {
   userId: Types.ObjectId;
   startAt: Date;
   endAt: Date;
+  /**
+   * Unpaid schedule hold lease: past this instant the row no longer blocks
+   * while its booking is still unpaid (utils/scheduleHold.ts).
+   */
+  expiresAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -27,7 +32,7 @@ const calendarReservationSchema = new Schema<ICalendarReservation>(
     key: { type: String, required: true, trim: true, maxlength: 200 },
     sourceType: {
       type: String,
-      enum: ["support", "meeting", "meeting_request", "booking"],
+      enum: ["support", "meeting", "meeting_request", "booking", "intake"],
       required: true,
     },
     sourceId: { type: Schema.Types.ObjectId, required: true },
@@ -35,6 +40,7 @@ const calendarReservationSchema = new Schema<ICalendarReservation>(
     userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     startAt: { type: Date, required: true },
     endAt: { type: Date, required: true },
+    expiresAt: { type: Date },
   },
   { timestamps: true },
 );

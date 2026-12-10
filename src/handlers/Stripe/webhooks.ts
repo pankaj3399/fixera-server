@@ -36,6 +36,7 @@ import {
 } from '../../utils/paymentRefundLedger';
 import { refundCountsAsCash } from '../../utils/paymentRefunds';
 import { SYSTEM_USER_ID } from '../../constants/system';
+import { settlePaidScheduleHoldSafely } from '../../utils/scheduleHoldSettlement';
 import { safeErrorSummary } from '../../utils/safeErrorLog';
 
 const WEBHOOK_PROCESSING_LEASE_MS = 5 * 60 * 1000;
@@ -692,6 +693,12 @@ async function handlePaymentIntentSucceeded(paymentIntent: Stripe.PaymentIntent,
         await repairPaymentRow(bookingId, paymentIntent);
         await applyPaidCheckoutBenefits(bookingId, paymentIntent.id, now);
         return;
+      }
+
+      if (statusChangedToBooked && (updated as any).scheduleHoldExpiresAt) {
+        // Paid after the one-hour start date hold ran out: claim the dates
+        // again, or ask for a new start date when someone else took them.
+        await settlePaidScheduleHoldSafely(updated._id);
       }
 
       // 19E round 5: durable charge record first (see above).

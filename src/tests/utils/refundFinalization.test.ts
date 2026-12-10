@@ -194,6 +194,13 @@ describe("FT3 #5 partial refund on a started booking without a resource plan", (
     expect(isoDays(finished)).toEqual([[A, ["2026-10-26", "2026-10-27"]]]);
   });
 
+  it("never retains dates a paid booking lost to an expired schedule hold", async () => {
+    const { retainPastScheduledWindow } = await import("../../utils/refundFinalization");
+    const lost: any = noPlanBooking({ needsNewStartDate: true });
+    expect(retainPastScheduledWindow(lost, new Date("2026-10-29T12:00:00Z"))).toBe(0);
+    expect(lost.resourcePlan).toBeUndefined();
+  });
+
   it("uses the booking time zone for the local calendar days", async () => {
     const { retainPastScheduledWindow } = await import("../../utils/refundFinalization");
     const booking: any = noPlanBooking({

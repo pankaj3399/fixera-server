@@ -8,6 +8,8 @@ import { BUSINESS_COUNTRY_PRIMARY_TIMEZONES, primaryTimeZoneForCountry } from ".
 import { DateTime } from "luxon";
 import { bookingCalendarOccupancies } from "./support/bookingCalendar";
 import { loadSharedCalendarBusy } from "./support/calendarBusy";
+import { getRenovationIntakePlan } from "./renovationPlanning";
+import { activeScheduleHoldClause } from "./scheduleHold";
 
 type DurationUnit = "hours" | "days";
 
@@ -655,6 +657,8 @@ const buildBlockedData = async (
     ],
   };
 
+  // An unpaid schedule hold stops blocking once its lease expires.
+  bookingFilter.$and.push(activeScheduleHoldClause());
   if (excludeBookingId && mongoose.isValidObjectId(excludeBookingId)) {
     bookingFilter._id = { $ne: new mongoose.Types.ObjectId(excludeBookingId) };
   }
@@ -700,7 +704,7 @@ const buildBlockedData = async (
   // multi-resource mode each member's own intervals are added per member, so an
   // unrelated employee is never marked busy.
   if (teamMemberIds.length === 1) {
-    const sharedBusy = await loadSharedCalendarBusy([teamMemberIds[0]]);
+    const sharedBusy = await loadSharedCalendarBusy([teamMemberIds[0]], { excludeBookingId });
     for (const interval of sharedBusy.byUser.get(teamMemberIds[0]) || []) {
       blockedRanges.push({
         start: new Date(interval.start),
@@ -998,6 +1002,8 @@ export const buildPerMemberBlockedData = async (
     ],
   };
 
+  // An unpaid schedule hold stops blocking once its lease expires.
+  bookingFilter.$and.push(activeScheduleHoldClause());
   if (excludeBookingId && mongoose.isValidObjectId(excludeBookingId)) {
     bookingFilter._id = { $ne: new mongoose.Types.ObjectId(excludeBookingId) };
   }
@@ -1029,7 +1035,7 @@ export const buildPerMemberBlockedData = async (
   // Step 4b: Add each member's own support/Meeting/legacy-request intervals.
   // Batched once; intervals are attached only to the members they belong to.
   if (teamMemberIds.length > 0) {
-    const sharedBusy = await loadSharedCalendarBusy(teamMemberIds);
+    const sharedBusy = await loadSharedCalendarBusy(teamMemberIds, { excludeBookingId });
     for (const memberId of teamMemberIds) {
       const intervals = sharedBusy.byUser.get(memberId) || [];
       if (intervals.length === 0) continue;
@@ -1223,6 +1229,8 @@ export const buildPerResourceBlockedDays = async (
     ],
   };
 
+  // An unpaid schedule hold stops blocking once its lease expires.
+  bookingFilter.$and.push(activeScheduleHoldClause());
   if (excludeBookingId && mongoose.isValidObjectId(excludeBookingId)) {
     bookingFilter._id = { $ne: new mongoose.Types.ObjectId(excludeBookingId) };
   }
@@ -3064,6 +3072,59 @@ export const buildProjectScheduleProposalsWithData = async (
       usedFallback: !earliestBookableDate,
     },
   };
+};
+
+/**
+ * Renovation RFQ intake: the earliest window in which the whole intake team is
+ * free for the package's intake duration plus intake buffer. The engine plans
+ * it like an execution without preparation, with the intake team as the
+ * project's resources. Null when the project has no intake to plan.
+ */
+export const planRenovationIntake = async (projectId: string, subprojectIndex?: number) => {
+  const { project, professional } = await loadProjectAndProfessional(projectId);
+  if (!project || !professional) return null;
+  const plan = getRenovationIntakePlan(project, subprojectIndex);
+  if (!plan) return null;
+  const intakeProject = {
+    ...project,
+    resources: plan.resources.map(String),
+    // The intake team attends together.
+    minResources: plan.resources.length,
+    minOverlapPercentage: 100,
+  };
+  const proposals = await buildProjectScheduleProposalsWithData(
+    intakeProject,
+    professional,
+    subprojectIndex,
+    plan.durationOverride,
+  );
+  const proposal = proposals?.earliestProposal || proposals?.shortestThroughputProposal;
+  if (!proposal) return null;
+  return {
+    startDate: new Date(proposal.start),
+    endDate: new Date(proposal.executionEnd),
+    bufferEndDate: new Date(proposal.end),
+    resources: plan.resources,
+    timeZone: resolveEffectiveScheduleTimeZone(professional),
+    scheduledAt: new Date(),
+  };
+};
+
+/**
+ * Preparation window that starts now and ends when the given preparation has
+ * passed in the professional's working time: the same end the engine uses as
+ * the earliest execution start.
+ */
+export const computePreparationWindow = async (projectId: string, preparation: Duration) => {
+  if (!(preparation?.value > 0)) return null;
+  const { project, professional } = await loadProjectAndProfessional(projectId);
+  if (!project || !professional) return null;
+  const availability = resolveAvailability(professional.companyAvailability);
+  const timeZone = resolveEffectiveScheduleTimeZone(professional);
+  const { isHoliday } = buildHolidayChecker(professional, timeZone);
+  const startDate = new Date();
+  const endDate = fromZonedTime(calculatePrepEnd(preparation, availability, timeZone, isHoliday), timeZone);
+  return endDate > startDate ? { startDate, endDate } : null;
 };
 
 /**
