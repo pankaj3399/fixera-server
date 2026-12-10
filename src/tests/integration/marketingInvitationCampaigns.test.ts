@@ -656,6 +656,99 @@ describeDb('invitation campaigns and lead audiences', () => {
     expect(providerNetworkAttempts).toEqual([]);
   });
 
+  it('duplicates a sent campaign into a fresh draft without send state or statistics', async () => {
+    await seedSubscriber({ email: 'subscriber@example.com', locale: 'nl' });
+    await seedLead({ email: 'lead@example.com', locale: 'nl' });
+    const created = await createCampaign({ utmCampaign: 'Spring invite' });
+    expect(created.status).toBe(201);
+    const sourceId = created.body.data._id;
+    const sent = await request('POST', `/api/admin/marketing-campaigns/${sourceId}/send`, {
+      cookie: adminCookie,
+    });
+    expect(sent.body.data.status).toBe('sent');
+    await MarketingCampaign.updateOne(
+      { _id: sourceId },
+      { $set: { lastPreviewCount: 2, lastPreviewAt: new Date(), lastPreviewCriteriaHash: 'abcd1234', lastError: 'old' } },
+    );
+    const before = await MarketingCampaign.findById(sourceId).lean();
+
+    const duplicated = await request('POST', `/api/admin/marketing-campaigns/${sourceId}/duplicate`, {
+      cookie: adminCookie,
+    });
+
+    expect(duplicated.status).toBe(201);
+    const copy = duplicated.body.data;
+    expect(copy._id).not.toBe(sourceId);
+    expect(copy).toMatchObject({
+      name: 'Invite professionals (copy)',
+      type: 'invitation',
+      audienceType: 'both',
+      status: 'draft',
+      content: campaignPayload().content,
+      audience: {
+        countries: ['BE'],
+        serviceKeys: ['plumbing'],
+        interestedServices: ['Plumbing'],
+        locales: ['nl', 'fr'],
+        roles: ['professional'],
+      },
+      utmCampaign: 'Spring invite',
+      autoSend: false,
+      deliveries: [],
+      sendAttempts: 0,
+      createdBy: String(admin._id),
+    });
+    for (const field of ['sentAt', 'scheduledAt', 'nextRetryAt', 'sendStartedAt', 'lastPreviewAt']) {
+      expect(copy[field] ?? null).toBeNull();
+    }
+    for (const field of ['lastError', 'sendClaimId', 'lastPreviewCount', 'lastPreviewCriteriaHash']) {
+      expect(copy[field]).toBeUndefined();
+    }
+    const after = await MarketingCampaign.findById(sourceId).lean();
+    expect(after).toEqual(before);
+
+    const sendCopy = await request('POST', `/api/admin/marketing-campaigns/${copy._id}/send`, {
+      cookie: adminCookie,
+    });
+    expect(sendCopy.status).toBe(200);
+    expect(sendCopy.body.data.status).toBe('sent');
+  });
+
+  it('never carries auto re-engagement into a duplicate and rejects unknown ids', async () => {
+    const source = await MarketingCampaign.create({
+      name: 'Come back',
+      type: 'reengagement',
+      audienceType: 'subscribers',
+      status: 'draft',
+      autoSend: true,
+      inactiveDays: 45,
+      content: { en: { subject: 'We miss you', htmlContent: '<p>Come back to Fixtract.</p>' } },
+      deliveries: [],
+    });
+
+    const duplicated = await request('POST', `/api/admin/marketing-campaigns/${source._id}/duplicate`, {
+      cookie: adminCookie,
+    });
+    expect(duplicated.status).toBe(201);
+    expect(duplicated.body.data).toMatchObject({ type: 'reengagement', inactiveDays: 45, autoSend: false, status: 'draft' });
+
+    const missing = await request(
+      'POST',
+      `/api/admin/marketing-campaigns/${new Types.ObjectId().toHexString()}/duplicate`,
+      { cookie: adminCookie },
+    );
+    expect(missing.status).toBe(404);
+    const invalid = await request('POST', '/api/admin/marketing-campaigns/not-an-id/duplicate', {
+      cookie: adminCookie,
+    });
+    expect(invalid.status).toBe(400);
+    const anonymous = await request('POST', `/api/admin/marketing-campaigns/${source._id}/duplicate`, {
+      cookie: null,
+    });
+    expect(anonymous.status).toBe(401);
+    expect(await MarketingCampaign.countDocuments({})).toBe(2);
+  });
+
   it('sends leads only by their own language and one row per mailbox, then updates lead send stamps', async () => {
     brevo.isMarketingDryRun.mockReturnValue(false);
     const shared = await seedLead({ email: 'shared-lead@example.com', locale: 'nl' });

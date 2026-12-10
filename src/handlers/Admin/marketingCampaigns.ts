@@ -473,6 +473,58 @@ export const updateMarketingCampaign = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * Copy a campaign into a new draft so an admin can adjust and send it again.
+ * Content (every locale), type, audience type, filters and settings are
+ * copied. Send state, schedule, provider ids, statistics and preview counts
+ * are not: the copy starts as a fresh draft that was never sent.
+ */
+export const duplicateMarketingCampaign = async (req: Request, res: Response) => {
+  try {
+    const { id } = params(req.params);
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, msg: 'Invalid campaign id' });
+    }
+    const source = await MarketingCampaign.findById(id).lean();
+    if (!source) return res.status(404).json({ success: false, msg: 'Campaign not found' });
+    const audienceType = campaignAudienceType(source.audienceType);
+    if (!audienceType) {
+      return res.status(400).json({
+        success: false,
+        msg: 'This campaign has an unsupported audience type. Edit it and select Subscribers, Subscribers+Leads, or Leads before duplicating.',
+      });
+    }
+    const audience = source.audience || ({} as any);
+    const content = JSON.parse(JSON.stringify(source.content || {}));
+    const copy = await MarketingCampaign.create({
+      name: `${String(source.name || 'Campaign').trim()} (copy)`,
+      type: source.type,
+      audienceType,
+      status: 'draft',
+      content,
+      audience: {
+        countries: [...(audience.countries || [])],
+        interestedServices: [...(audience.interestedServices || [])],
+        serviceKeys: [...(audience.serviceKeys || [])],
+        locales: [...(audience.locales || [])],
+        roles: audience.roles?.length ? [...audience.roles] : ['customer', 'professional'],
+      },
+      inactiveDays: source.type === 'reengagement' ? source.inactiveDays : undefined,
+      // The daily job sends auto re-engagement drafts. A copy must never be
+      // sent without the admin turning this on again.
+      autoSend: false,
+      scheduledAt: null,
+      utmCampaign: source.utmCampaign,
+      createdBy: (req as any).admin?._id ?? (req as any).user?._id,
+      deliveries: [],
+    });
+    return res.status(201).json({ success: true, data: serializeCampaign(copy) });
+  } catch (error: any) {
+    console.error('duplicateMarketingCampaign:', error);
+    return res.status(500).json({ success: false, msg: 'Failed to duplicate campaign' });
+  }
+};
+
 export const deleteMarketingCampaign = async (req: Request, res: Response) => {
   try {
     const { id } = params(req.params);
