@@ -40,6 +40,7 @@ vi.mock('../../utils/marketing/brevoMarketing', async (importOriginal) => {
     isBrevoMarketingConfigured: () => true,
     isMarketingDryRun: brevo.isMarketingDryRun,
     assertBrevoMarketingTemplateContract: vi.fn(),
+    assertBrevoMarketingSender: vi.fn(),
   };
 });
 
