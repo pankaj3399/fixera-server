@@ -51,6 +51,7 @@ import { localizeNotificationText } from '../../i18n/notificationText';
 import { bookingForViewer } from '../../utils/invoiceVisibility';
 import { confirmPayment } from '../../handlers/Stripe/payment';
 import { settleSucceededPaymentIntent } from '../../handlers/Stripe/webhooks';
+import { runNotificationReminders } from '../../utils/notifications/runNotificationReminders';
 
 const response = () => {
   const res: any = { statusCode: 200, body: undefined };
@@ -463,6 +464,22 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
     } finally {
       vi.setSystemTime(new Date('2027-01-04T07:00:00Z'));
     }
+  });
+
+  it('sends no start-date reminder for dates a paid booking lost, until a new date is accepted', async () => {
+    const pastStart = { scheduledStartDate: new Date('2026-12-28T23:00:00Z'), scheduledExecutionEndDate: new Date('2026-12-31T16:00:00Z') };
+    const lost = await acceptedQuoteBooking();
+    const kept = await acceptedQuoteBooking();
+    await Booking.updateMany({ _id: { $in: [lost._id, kept._id] } }, { $set: { status: 'booked', ...pastStart } });
+    await Booking.updateOne({ _id: lost._id }, { $set: { needsNewStartDate: true } });
+    notifyMock.mockClear();
+    await runNotificationReminders();
+    const reminded = notifyMock.mock.calls
+      .map(([args]: any[]) => args)
+      .filter((args: any) => args.eventKey === 'professional.booking_not_started_reminder')
+      .map((args: any) => args.entityId);
+    expect(reminded).toEqual([String(kept._id)]);
+    expect((await Booking.findById(lost._id).lean() as any).notificationReminders?.notStartedCount ?? 0).toBe(0);
   });
 
   it('lets preparations overlap and keeps the planning team bookable during a preparation', async () => {

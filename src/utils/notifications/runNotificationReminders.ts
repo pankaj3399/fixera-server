@@ -440,6 +440,9 @@ export async function runNotificationReminders(): Promise<ReminderJobCounts> {
       status: 'booked',
       scheduledStartDate: { $lte: startOfToday },
       actualStartDate: { $exists: false },
+      // Dates lost to an expired schedule hold are not a start date to chase:
+      // wait until the parties accept a new one.
+      needsNewStartDate: { $ne: true },
       $or: [
         { 'notificationReminders.notStartedCount': { $exists: false } },
         { 'notificationReminders.notStartedCount': { $lt: 3 } },
