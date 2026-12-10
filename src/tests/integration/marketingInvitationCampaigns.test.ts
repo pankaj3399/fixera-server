@@ -40,6 +40,7 @@ vi.mock('../../utils/marketing/brevoMarketing', async (importOriginal) => {
     isBrevoMarketingConfigured: () => true,
     isMarketingDryRun: brevo.isMarketingDryRun,
     assertBrevoMarketingTemplateContract: vi.fn(),
+    assertBrevoMarketingSender: vi.fn(),
   };
 });
 
@@ -653,6 +654,150 @@ describeDb('invitation campaigns and lead audiences', () => {
     expect(brevo.createCampaignList).not.toHaveBeenCalled();
     expect(brevo.syncContactsToList).not.toHaveBeenCalled();
     expect(providerNetworkAttempts).toEqual([]);
+  });
+
+  it('returns subscriber counts per filter option that ignore only their own filter', async () => {
+    await seedSubscriber({ email: 'a@example.com', region: 'BE', locale: 'nl', serviceKeys: ['plumbing'] });
+    await seedSubscriber({ email: 'b@example.com', region: 'BE', locale: 'fr', serviceKeys: ['plumbing', 'painting'] });
+    await seedSubscriber({ email: 'c@example.com', region: 'NL', locale: 'nl', serviceKeys: ['painting'] });
+    await seedSubscriber({
+      email: 'd@example.com',
+      region: 'BE',
+      locale: 'nl',
+      serviceKeys: ['plumbing'],
+      unsubscribedAt: new Date('2026-02-01T00:00:00.000Z'),
+    });
+
+    const all = await request('GET', '/api/admin/marketing-subscribers?limit=100', { cookie: adminCookie });
+    expect(all.status).toBe(200);
+    expect(all.body.data.facets).toEqual({
+      region: [
+        { value: 'BE', count: 3 },
+        { value: 'NL', count: 1 },
+      ],
+      locale: [
+        { value: 'nl', count: 3 },
+        { value: 'fr', count: 1 },
+      ],
+      // Seeded rows hold each service as a key and a label; both are counted
+      // because the service filter matches either field.
+      service: [
+        { value: 'plumbing', count: 3 },
+        { value: 'Plumbing', count: 3 },
+        { value: 'painting', count: 2 },
+        { value: 'Painting', count: 2 },
+      ].sort((x, y) => y.count - x.count || x.value.localeCompare(y.value)),
+      status: { active: 3, unsubscribed: 1 },
+    });
+
+    const activeBelgium = await request(
+      'GET',
+      '/api/admin/marketing-subscribers?status=active&region=BE&limit=100',
+      { cookie: adminCookie },
+    );
+    expect(activeBelgium.body.data.pagination.total).toBe(2);
+    expect(activeBelgium.body.data.facets.region).toEqual([
+      { value: 'BE', count: 2 },
+      { value: 'NL', count: 1 },
+    ]);
+    expect(activeBelgium.body.data.facets.status).toEqual({ active: 2, unsubscribed: 1 });
+    expect(activeBelgium.body.data.facets.locale).toEqual([
+      { value: 'fr', count: 1 },
+      { value: 'nl', count: 1 },
+    ]);
+  });
+
+  it('duplicates a sent campaign into a fresh draft without send state or statistics', async () => {
+    await seedSubscriber({ email: 'subscriber@example.com', locale: 'nl' });
+    await seedLead({ email: 'lead@example.com', locale: 'nl' });
+    const created = await createCampaign({ utmCampaign: 'Spring invite' });
+    expect(created.status).toBe(201);
+    const sourceId = created.body.data._id;
+    const sent = await request('POST', `/api/admin/marketing-campaigns/${sourceId}/send`, {
+      cookie: adminCookie,
+    });
+    expect(sent.body.data.status).toBe('sent');
+    await MarketingCampaign.updateOne(
+      { _id: sourceId },
+      { $set: { lastPreviewCount: 2, lastPreviewAt: new Date(), lastPreviewCriteriaHash: 'abcd1234', lastError: 'old' } },
+    );
+    const before = await MarketingCampaign.findById(sourceId).lean();
+
+    const duplicated = await request('POST', `/api/admin/marketing-campaigns/${sourceId}/duplicate`, {
+      cookie: adminCookie,
+    });
+
+    expect(duplicated.status).toBe(201);
+    const copy = duplicated.body.data;
+    expect(copy._id).not.toBe(sourceId);
+    expect(copy).toMatchObject({
+      name: 'Invite professionals (copy)',
+      type: 'invitation',
+      audienceType: 'both',
+      status: 'draft',
+      content: campaignPayload().content,
+      audience: {
+        countries: ['BE'],
+        serviceKeys: ['plumbing'],
+        interestedServices: ['Plumbing'],
+        locales: ['nl', 'fr'],
+        roles: ['professional'],
+      },
+      utmCampaign: 'Spring invite',
+      autoSend: false,
+      deliveries: [],
+      sendAttempts: 0,
+      createdBy: String(admin._id),
+    });
+    for (const field of ['sentAt', 'scheduledAt', 'nextRetryAt', 'sendStartedAt', 'lastPreviewAt']) {
+      expect(copy[field] ?? null).toBeNull();
+    }
+    for (const field of ['lastError', 'sendClaimId', 'lastPreviewCount', 'lastPreviewCriteriaHash']) {
+      expect(copy[field]).toBeUndefined();
+    }
+    const after = await MarketingCampaign.findById(sourceId).lean();
+    expect(after).toEqual(before);
+
+    const sendCopy = await request('POST', `/api/admin/marketing-campaigns/${copy._id}/send`, {
+      cookie: adminCookie,
+    });
+    expect(sendCopy.status).toBe(200);
+    expect(sendCopy.body.data.status).toBe('sent');
+  });
+
+  it('never carries auto re-engagement into a duplicate and rejects unknown ids', async () => {
+    const source = await MarketingCampaign.create({
+      name: 'Come back',
+      type: 'reengagement',
+      audienceType: 'subscribers',
+      status: 'draft',
+      autoSend: true,
+      inactiveDays: 45,
+      content: { en: { subject: 'We miss you', htmlContent: '<p>Come back to Fixtract.</p>' } },
+      deliveries: [],
+    });
+
+    const duplicated = await request('POST', `/api/admin/marketing-campaigns/${source._id}/duplicate`, {
+      cookie: adminCookie,
+    });
+    expect(duplicated.status).toBe(201);
+    expect(duplicated.body.data).toMatchObject({ type: 'reengagement', inactiveDays: 45, autoSend: false, status: 'draft' });
+
+    const missing = await request(
+      'POST',
+      `/api/admin/marketing-campaigns/${new Types.ObjectId().toHexString()}/duplicate`,
+      { cookie: adminCookie },
+    );
+    expect(missing.status).toBe(404);
+    const invalid = await request('POST', '/api/admin/marketing-campaigns/not-an-id/duplicate', {
+      cookie: adminCookie,
+    });
+    expect(invalid.status).toBe(400);
+    const anonymous = await request('POST', `/api/admin/marketing-campaigns/${source._id}/duplicate`, {
+      cookie: null,
+    });
+    expect(anonymous.status).toBe(401);
+    expect(await MarketingCampaign.countDocuments({})).toBe(2);
   });
 
   it('sends leads only by their own language and one row per mailbox, then updates lead send stamps', async () => {

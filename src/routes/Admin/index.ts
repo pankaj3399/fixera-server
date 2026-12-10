@@ -151,6 +151,7 @@ import {
   createMarketingCampaign,
   updateMarketingCampaign,
   deleteMarketingCampaign,
+  duplicateMarketingCampaign,
   previewMarketingAudience,
   sendMarketingCampaignNow,
   refreshMarketingCampaignStats,
@@ -442,6 +443,7 @@ adminRouter.route('/marketing-campaigns/templates').get(listMarketingTemplates);
 adminRouter.route('/marketing-campaigns/auto-translate').post(marketingAutoTranslateLimiter, autoTranslateMarketingCampaign);
 adminRouter.route('/marketing-campaigns/service-options').get(listMarketingServiceOptions);
 adminRouter.route('/marketing-campaigns/:id/send').post(sendMarketingCampaignNow);
+adminRouter.route('/marketing-campaigns/:id/duplicate').post(duplicateMarketingCampaign);
 adminRouter.route('/marketing-campaigns/:id/stats').post(refreshMarketingCampaignStats);
 adminRouter.route('/marketing-campaigns/:id').get(getMarketingCampaign).patch(updateMarketingCampaign).delete(deleteMarketingCampaign);
 adminRouter.route('/marketing-subscribers').get(listMarketingSubscribers);

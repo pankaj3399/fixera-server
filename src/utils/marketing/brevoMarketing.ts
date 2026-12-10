@@ -65,18 +65,99 @@ function createTransactionalEmailsApi(): TransactionalEmailsApi {
   return api;
 }
 
-function sanitizedBrevoError(error: unknown): { status?: number | string; code?: string; message: string } {
+/** Brevo's own reason from an SDK (axios) or fetch failure, without secrets. */
+function brevoProviderDetails(error: unknown): {
+  status?: number;
+  providerCode?: string;
+  providerMessage?: string;
+} {
+  const value = error as {
+    status?: number | string;
+    statusCode?: number | string;
+    providerCode?: string;
+    providerMessage?: string;
+    body?: { code?: unknown; message?: unknown };
+    response?: { status?: number | string; data?: { code?: unknown; message?: unknown } };
+  };
+  const rawStatus = Number(value?.response?.status ?? value?.status ?? value?.statusCode);
+  const data = value?.response?.data ?? value?.body;
+  const providerMessage =
+    typeof value?.providerMessage === 'string'
+      ? value.providerMessage
+      : typeof data?.message === 'string'
+        ? data.message
+        : undefined;
+  const providerCode =
+    typeof value?.providerCode === 'string'
+      ? value.providerCode
+      : typeof data?.code === 'string'
+        ? data.code
+        : undefined;
+  return {
+    ...(Number.isFinite(rawStatus) && rawStatus > 0 ? { status: rawStatus } : {}),
+    ...(providerCode ? { providerCode: providerCode.slice(0, 80) } : {}),
+    ...(providerMessage ? { providerMessage: providerMessage.replace(/\s+/g, ' ').trim().slice(0, 300) } : {}),
+  };
+}
+
+function sanitizedBrevoError(error: unknown): {
+  status?: number | string;
+  code?: string;
+  message: string;
+  providerCode?: string;
+  providerMessage?: string;
+} {
   const value = error as {
     status?: number | string;
     code?: string;
     message?: string;
     response?: { status?: number | string };
   };
+  const provider = brevoProviderDetails(error);
   return {
     status: value?.response?.status || value?.status,
     code: value?.code,
     message: typeof value?.message === 'string' ? value.message.slice(0, 200) : 'Brevo request failed',
+    ...(provider.providerCode ? { providerCode: provider.providerCode } : {}),
+    ...(provider.providerMessage ? { providerMessage: provider.providerMessage } : {}),
   };
+}
+
+/**
+ * A failed Brevo call with the HTTP status and Brevo's own reason. Delivery
+ * code turns it into an admin-facing explanation instead of a generic error.
+ */
+export class BrevoRequestError extends Error {
+  readonly status?: number;
+  readonly providerCode?: string;
+  readonly providerMessage?: string;
+  readonly operation: string;
+
+  constructor(operation: string, cause: unknown) {
+    super(`Brevo ${operation} failed`);
+    this.name = 'BrevoRequestError';
+    this.operation = operation;
+    const details = brevoProviderDetails(cause);
+    this.status = details.status;
+    this.providerCode = details.providerCode;
+    this.providerMessage = details.providerMessage;
+  }
+}
+
+/** A server setting that blocks live delivery. The message names the setting. */
+export class MarketingDeliveryConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MarketingDeliveryConfigError';
+  }
+}
+
+/** Brevo's import is asynchronous; a slow import is retryable. */
+export class BrevoImportPendingError extends Error {
+  constructor(readonly processId: number, readonly timeoutMs: number) {
+    super(`Brevo contact import ${processId} did not complete within ${timeoutMs}ms`);
+    this.name = 'BrevoImportPendingError';
+  }
 }
 
 function brevoRequestTimeoutMs(): number {
@@ -117,10 +198,10 @@ async function requestBrevoJson<T>(
           : `Brevo request failed with status ${response.status}`;
       const error = new Error(message) as Error & {
         status?: number;
-        response?: { status: number };
+        response?: { status: number; data?: unknown };
       };
       error.status = response.status;
-      error.response = { status: response.status };
+      error.response = { status: response.status, data: body };
       throw error;
     }
     return body as T;
@@ -286,7 +367,7 @@ export async function getBrevoMarketingTemplateHtml(
       templateId,
       ...sanitizedBrevoError(error),
     });
-    throw new Error(`Brevo template ${templateId} could not be validated`);
+    throw new BrevoRequestError(`template ${templateId} lookup`, error);
   }
 }
 
@@ -322,7 +403,13 @@ export async function createCampaignList(name: string): Promise<number> {
   const list = new CreateList();
   list.name = name.slice(0, 100);
   list.folderId = folderId;
-  const created = await api.createList(list);
+  let created;
+  try {
+    created = await api.createList(list);
+  } catch (error) {
+    console.error('[Brevo] createList failed', sanitizedBrevoError(error));
+    throw new BrevoRequestError('contact list creation', error);
+  }
   const id = created.body?.id;
   if (!id) throw new Error('Failed to create Brevo list');
   return id;
@@ -374,7 +461,7 @@ async function waitForImport(processId: number): Promise<void> {
     if (String(processState.body?.status) === 'completed') return;
     await new Promise((resolve) => setTimeout(resolve, 1_000));
   }
-  throw new Error(`Brevo contact import ${processId} did not complete within ${timeout}ms`);
+  throw new BrevoImportPendingError(processId, timeout);
 }
 
 /** Upsert contacts into a list and wait until Brevo has finished the asynchronous import. */
@@ -432,7 +519,8 @@ export async function syncContactsToList(
         sample: maskEmail(slice[0]?.email || ''),
         ...sanitizedBrevoError(error),
       });
-      throw new Error('Brevo contact import failed');
+      if (error instanceof BrevoImportPendingError) throw error;
+      throw new BrevoRequestError('contact import', error);
     }
     imported += slice.length;
   }
@@ -500,7 +588,7 @@ export async function createBrevoCampaign(
     created = await api.createEmailCampaign(campaign);
   } catch (error) {
     console.error('[Brevo] createEmailCampaign failed', sanitizedBrevoError(error));
-    throw new Error('Brevo campaign creation failed');
+    throw new BrevoRequestError('campaign creation', error);
   }
   const campaignId = created.body?.id;
   if (!campaignId) throw new Error('Brevo createEmailCampaign returned no id');
@@ -508,18 +596,46 @@ export async function createBrevoCampaign(
   return { campaignId };
 }
 
+/**
+ * @getbrevo/brevo 3.0.1 sends the numeric campaign id as the request body of
+ * sendEmailCampaignNow and getEmailCampaign. axios refuses a number body
+ * ("Data after transformation must be a string, an ArrayBuffer, a Buffer, or
+ * a Stream") before any request leaves the server, so these calls go through
+ * the plain JSON client instead of the SDK.
+ */
+async function getBrevoEmailCampaign(campaignId: number): Promise<{
+  status?: unknown;
+  statistics?: {
+    globalStats?: {
+      sent?: number;
+      delivered?: number;
+      uniqueViews?: number;
+      uniqueClicks?: number;
+      unsubscriptions?: number;
+      softBounces?: number;
+      hardBounces?: number;
+    };
+  };
+}> {
+  return requestBrevoJson(
+    `/emailCampaigns/${encodeURIComponent(String(campaignId))}?statistics=globalStats`,
+    { method: 'GET' },
+  );
+}
+
 export async function sendBrevoCampaignNow(campaignId: number): Promise<void> {
-  const api = createCampaignsApi();
   try {
-    await api.sendEmailCampaignNow(campaignId);
+    await requestBrevoJson(`/emailCampaigns/${encodeURIComponent(String(campaignId))}/sendNow`, {
+      method: 'POST',
+    });
   } catch (error) {
-    const current = await api.getEmailCampaign(campaignId, 'globalStats').catch(() => null);
-    if (['sent', 'queued', 'in_process'].includes(String(current?.body?.status))) return;
+    const current = await getBrevoEmailCampaign(campaignId).catch(() => null);
+    if (['sent', 'queued', 'in_process'].includes(String(current?.status))) return;
     console.error('[Brevo] sendEmailCampaignNow failed', {
       campaignId,
       ...sanitizedBrevoError(error),
     });
-    throw new Error('Brevo campaign send failed');
+    throw new BrevoRequestError('campaign send', error);
   }
 }
 
@@ -533,9 +649,7 @@ export async function fetchBrevoCampaignStats(campaignId: number): Promise<{
   hardBounces: number;
   status?: string;
 }> {
-  const api = createCampaignsApi();
-  const res = await api.getEmailCampaign(campaignId, 'globalStats');
-  const body = res.body;
+  const body = await getBrevoEmailCampaign(campaignId);
   const global = body?.statistics?.globalStats;
   return {
     sent: global?.sent ?? 0,
@@ -547,4 +661,102 @@ export async function fetchBrevoCampaignStats(campaignId: number): Promise<{
     hardBounces: global?.hardBounces ?? 0,
     status: body?.status != null ? String(body.status) : undefined,
   };
+}
+
+/**
+ * Live delivery preflight. Brevo only sends campaigns from a sender that is
+ * registered and verified in the account, so check FROM_EMAIL before any list,
+ * contact import or campaign draft is created.
+ */
+export async function assertBrevoMarketingSender(): Promise<void> {
+  const fromEmail = process.env.FROM_EMAIL?.trim();
+  if (!fromEmail) {
+    throw new MarketingDeliveryConfigError(
+      'FROM_EMAIL is not set on the server. Set it to a sender address that is verified in Brevo, then send again.',
+    );
+  }
+  let senders: Array<{ email?: unknown; active?: unknown }>;
+  try {
+    const response = await requestBrevoJson<{ senders?: Array<{ email?: unknown; active?: unknown }> }>(
+      '/senders',
+      { method: 'GET' },
+    );
+    senders = Array.isArray(response.senders) ? response.senders : [];
+  } catch (error) {
+    console.error('[Brevo] sender lookup failed', sanitizedBrevoError(error));
+    throw new BrevoRequestError('sender lookup', error);
+  }
+  const wanted = fromEmail.toLowerCase();
+  const sender = senders.find(
+    (candidate) => typeof candidate.email === 'string' && candidate.email.trim().toLowerCase() === wanted,
+  );
+  if (!sender) {
+    throw new MarketingDeliveryConfigError(
+      `FROM_EMAIL ${fromEmail} is not a verified sender in Brevo. Add and verify it in Brevo under Senders, domains and dedicated IPs, or set FROM_EMAIL to a sender that is already verified there.`,
+    );
+  }
+  if (sender.active === false) {
+    throw new MarketingDeliveryConfigError(
+      `FROM_EMAIL ${fromEmail} is registered in Brevo but not yet verified (inactive). Confirm the verification email Brevo sent to that address, then send again.`,
+    );
+  }
+}
+
+const UNRECOGNISED_IP_RE = /unrecogni[sz]ed IP address\s+([0-9a-f.:]+)/i;
+
+function providerReason(message: string | undefined): string {
+  if (!message) return '';
+  return message
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/\s+/g, ' ')
+    .replace(/[\s.:,;]+$/, '')
+    .trim()
+    .slice(0, 200);
+}
+
+/**
+ * Admin-facing explanation for a failed live campaign send. It names the
+ * Brevo setting or server variable to fix and never contains a key or a stack.
+ * Returns undefined for failures that have no safe, specific explanation.
+ */
+export function describeMarketingDeliveryFailure(error: unknown): string | undefined {
+  if (error instanceof MarketingContentError || error instanceof MarketingDeliveryConfigError) {
+    return error.message;
+  }
+  if (error instanceof BrevoImportPendingError) {
+    return 'Brevo is still importing the contacts for this campaign. Send it again in a few minutes; the imported contacts are kept.';
+  }
+  const details =
+    error instanceof BrevoRequestError
+      ? { status: error.status, providerCode: error.providerCode, providerMessage: error.providerMessage }
+      : brevoProviderDetails(error);
+  const operation = error instanceof BrevoRequestError ? error.operation : 'request';
+  if (!details.status) {
+    if (error instanceof BrevoRequestError) {
+      return `Brevo could not be reached during the ${operation}. Try again in a few minutes.`;
+    }
+    return undefined;
+  }
+  const reason = providerReason(details.providerMessage);
+  if (details.status === 401) {
+    const ip = UNRECOGNISED_IP_RE.exec(details.providerMessage || '')?.[1]?.replace(/[.:]+$/, '');
+    if (ip) {
+      return `Brevo blocked this server's IP address ${ip}. In Brevo, open Security > Authorised IPs and either add this address or deactivate IP blocking, because the server's address changes between requests.`;
+    }
+    return `Brevo did not accept the BREVO_API_KEY set on the server${reason ? ` (${reason})` : ''}. Create a new key in Brevo and update BREVO_API_KEY.`;
+  }
+  if (details.status === 400 && /sender/i.test(details.providerMessage || '')) {
+    const fromEmail = process.env.FROM_EMAIL?.trim() || 'address';
+    return `Brevo rejected the sender FROM_EMAIL ${fromEmail}${reason ? ` (${reason})` : ''}. Verify this address as a sender in Brevo.`;
+  }
+  if (details.status === 402) {
+    return `Brevo refused the ${operation}: ${reason || 'the account has no sending credits left'}. Check the Brevo plan and credits.`;
+  }
+  if (details.status === 403) {
+    return `Brevo refused the ${operation}: ${reason || 'permission denied'}. Check that the Brevo account is activated for email campaigns.`;
+  }
+  if (details.status === 404 && /^template /.test(operation)) {
+    return `The Brevo ${operation.replace(/ lookup$/, '')} was not found. Choose an active template in the campaign.`;
+  }
+  return `Brevo rejected the ${operation} with status ${details.status}${reason ? `: ${reason}` : ''}.`;
 }

@@ -590,6 +590,98 @@ describeDb('marketing leads admin API', () => {
     expect((await request('GET', '/api/admin/marketing-leads?locale=Klingon', { cookie: superCookie })).status).toBe(400);
   });
 
+  it('filters by lead status and returns per-option counts that ignore only their own filter', async () => {
+    await seedLead({ email: 'alpha@example.com', country: 'BE', locale: 'nl', serviceKeys: ['plumbing'] });
+    await seedLead({ email: 'beta@example.com', country: 'NL', locale: 'nl', serviceKeys: ['plumbing'] });
+    await seedLead({
+      email: 'gamma@example.com',
+      country: 'BE',
+      locale: 'fr',
+      serviceKeys: ['painting'],
+      interestedServices: ['Painting'],
+    });
+    await seedLead({ email: 'blocked@example.com', country: 'BE', locale: 'nl', serviceKeys: ['plumbing'] });
+    await seedLead({
+      email: 'own-optout@example.com',
+      country: 'BE',
+      locale: 'fr',
+      serviceKeys: ['plumbing'],
+      unsubscribedAt: new Date('2026-01-01T00:00:00.000Z'),
+    });
+    await seedLead({ email: 'Sub-Optout@Example.com', country: 'NL', locale: 'nl', serviceKeys: ['plumbing'] });
+    await seedLead({ email: 'deleted@example.com', country: 'BE', status: 'deleted' });
+    await MarketingSuppression.create({ emailNormalized: 'blocked@example.com', reason: 'provider', source: 'brevo' });
+    await MarketingSubscriber.create({
+      email: 'sub-optout@example.com',
+      emailNormalized: 'sub-optout@example.com',
+      unsubscribedAt: new Date('2026-01-01T00:00:00.000Z'),
+      locale: 'nl',
+      interestedServices: [],
+      unsubscribeToken: 'sub-token-facets',
+    });
+
+    const all = await request('GET', '/api/admin/marketing-leads?limit=100', { cookie: superCookie });
+    expect(all.status).toBe(200);
+    expect(all.body.data.pagination.total).toBe(6);
+    expect(all.body.data.facets).toEqual({
+      country: [
+        { value: 'BE', count: 4 },
+        { value: 'NL', count: 2 },
+      ],
+      locale: [
+        { value: 'nl', count: 4 },
+        { value: 'fr', count: 2 },
+      ],
+      service: [
+        { value: 'plumbing', count: 5 },
+        { value: 'painting', count: 1 },
+      ],
+      suppression: { eligible: 3, suppressed: 3 },
+    });
+
+    const suppressed = await request('GET', '/api/admin/marketing-leads?suppression=suppressed&limit=100', {
+      cookie: superCookie,
+    });
+    expect(suppressed.body.data.leads.map((lead: any) => lead.email).sort()).toEqual([
+      'blocked@example.com',
+      'own-optout@example.com',
+      'sub-optout@example.com',
+    ]);
+    expect(suppressed.body.data.leads.every((lead: any) => lead.suppressed)).toBe(true);
+    // The status counts ignore the status filter; the other counts apply it.
+    expect(suppressed.body.data.facets.suppression).toEqual({ eligible: 3, suppressed: 3 });
+    expect(suppressed.body.data.facets.country).toEqual([
+      { value: 'BE', count: 2 },
+      { value: 'NL', count: 1 },
+    ]);
+
+    const eligibleInBelgium = await request(
+      'GET',
+      '/api/admin/marketing-leads?suppression=eligible&country=BE&limit=100',
+      { cookie: superCookie },
+    );
+    expect(eligibleInBelgium.body.data.leads.map((lead: any) => lead.email).sort()).toEqual([
+      'alpha@example.com',
+      'gamma@example.com',
+    ]);
+    expect(eligibleInBelgium.body.data.leads.some((lead: any) => lead.suppressed)).toBe(false);
+    expect(eligibleInBelgium.body.data.facets).toMatchObject({
+      country: [
+        { value: 'BE', count: 2 },
+        { value: 'NL', count: 1 },
+      ],
+      locale: [
+        { value: 'fr', count: 1 },
+        { value: 'nl', count: 1 },
+      ],
+      suppression: { eligible: 2, suppressed: 2 },
+    });
+
+    expect(
+      (await request('GET', '/api/admin/marketing-leads?suppression=maybe', { cookie: superCookie })).status,
+    ).toBe(400);
+  });
+
   it('deletes only the selected row and allows a later re-import', async () => {
     const plumbing = await seedLead({ email: 'row@example.com', serviceKeys: ['plumbing'] });
     const painting = await seedLead({

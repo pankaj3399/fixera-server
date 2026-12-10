@@ -4,6 +4,9 @@ import multer from 'multer';
 import { fromBuffer as fileTypeFromBuffer } from 'file-type';
 import MarketingLead from '../../models/marketingLead';
 import MarketingLeadImport from '../../models/marketingLeadImport';
+import MarketingSubscriber from '../../models/marketingSubscriber';
+import MarketingSuppression from '../../models/marketingSuppression';
+import { normalizeEmail } from '../../utils/marketing/normalizeEmail';
 import { params } from '../../utils/requestParams';
 import { UserFacingError } from '../../utils/appErrors';
 import { safeErrorSummary } from '../../utils/safeErrorLog';
@@ -444,9 +447,52 @@ export const importMarketingLeads = async (req: Request, res: Response) => {
   }
 };
 
+/** Count of rows per value, for the counts shown next to filter options. */
+export type FacetCount = { value: string; count: number };
+
+async function leadFacetCounts(
+  match: Record<string, unknown>,
+  field: 'country' | 'locale' | 'serviceKeys',
+): Promise<FacetCount[]> {
+  const rows = await MarketingLead.aggregate<{ _id: unknown; count: number }>([
+    { $match: match },
+    ...(field === 'serviceKeys' ? [{ $unwind: '$serviceKeys' }] : []),
+    { $group: { _id: `$${field}`, count: { $sum: 1 } } },
+  ]);
+  return rows
+    .filter((row) => typeof row._id === 'string' && row._id.trim())
+    .map((row) => ({ value: String(row._id), count: row.count }))
+    .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+}
+
+/**
+ * Normalized mailboxes that suppress a lead whatever its own row says: a
+ * global suppression, or a subscriber who unsubscribed or was blacklisted by
+ * the provider. These are the sources leadSuppressionState reads.
+ */
+async function suppressedLeadMailboxes(): Promise<string[]> {
+  const unsubscribed = {
+    $or: [{ unsubscribedAt: { $ne: null } }, { brevoUnsubscribedAt: { $ne: null } }],
+  };
+  const [global, subscriberNormalized, subscriberRaw] = await Promise.all([
+    MarketingSuppression.distinct('emailNormalized'),
+    MarketingSubscriber.distinct('emailNormalized', unsubscribed),
+    MarketingSubscriber.distinct('email', unsubscribed),
+  ]);
+  return Array.from(
+    new Set(
+      [...global, ...subscriberNormalized, ...subscriberRaw]
+        .map((email) => normalizeEmail(String(email || '')))
+        .filter(Boolean),
+    ),
+  );
+}
+
+const LEAD_SUPPRESSION_FILTERS = ['eligible', 'suppressed'] as const;
+
 export const listMarketingLeads = async (req: Request, res: Response) => {
   try {
-    const { page, limit, q, country, locale, serviceKey, status, sort, direction } = req.query;
+    const { page, limit, q, country, locale, serviceKey, status, sort, direction, suppression } = req.query;
     const pageNumber = Math.max(Math.floor(Number(page) || 1), 1);
     const limitNumber = Math.min(
       Math.max(Math.floor(Number(limit) || DEFAULT_LIMIT), 1),
@@ -454,7 +500,7 @@ export const listMarketingLeads = async (req: Request, res: Response) => {
     );
     const skip = (pageNumber - 1) * limitNumber;
 
-    const query: Record<string, unknown> = {
+    const base: Record<string, unknown> = {
       identityHash: { $exists: true },
     };
 
@@ -462,29 +508,63 @@ export const listMarketingLeads = async (req: Request, res: Response) => {
     if (!['active', 'deleted', 'all'].includes(statusValue)) {
       return res.status(400).json({ success: false, msg: 'Invalid lead status', code: 'VALIDATION' });
     }
-    if (statusValue !== 'all') query.status = statusValue;
+    if (statusValue !== 'all') base.status = statusValue;
 
     if (typeof q === 'string' && q.trim().length >= 2) {
       const escaped = q.trim().slice(0, 200).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      query.emailNormalized = new RegExp(escaped, 'i');
+      base.emailNormalized = new RegExp(escaped, 'i');
     }
+
+    // Each dropdown filter is kept apart so its counts can apply every other
+    // active filter but not its own.
+    const filters: Record<'country' | 'locale' | 'service' | 'suppression', Record<string, unknown> | null> = {
+      country: null,
+      locale: null,
+      service: null,
+      suppression: null,
+    };
     if (typeof country === 'string' && country.trim()) {
       const canonicalCountry = normalizeMarketingCountry(country);
       if (!canonicalCountry) {
         return res.status(400).json({ success: false, msg: 'Enter a valid country', code: 'VALIDATION' });
       }
-      query.country = canonicalCountry;
+      filters.country = { country: canonicalCountry };
     }
     if (typeof locale === 'string' && locale.trim()) {
       const canonicalLocale = normalizeMarketingLanguage(locale);
       if (!canonicalLocale) {
         return res.status(400).json({ success: false, msg: 'Unsupported language', code: 'VALIDATION' });
       }
-      query.locale = canonicalLocale;
+      filters.locale = { locale: canonicalLocale };
     }
     if (typeof serviceKey === 'string' && serviceKey.trim()) {
-      query.serviceKeys = serviceKey.trim().slice(0, 120);
+      filters.service = { serviceKeys: serviceKey.trim().slice(0, 120) };
     }
+    const suppressionValue =
+      typeof suppression === 'string' && suppression.trim() ? suppression.trim().toLowerCase() : 'all';
+    if (
+      suppressionValue !== 'all' &&
+      !(LEAD_SUPPRESSION_FILTERS as readonly string[]).includes(suppressionValue)
+    ) {
+      return res.status(400).json({ success: false, msg: 'Invalid lead status filter', code: 'VALIDATION' });
+    }
+    const suppressedMailboxes = await suppressedLeadMailboxes();
+    const suppressedClause = {
+      $or: [{ unsubscribedAt: { $ne: null } }, { emailNormalized: { $in: suppressedMailboxes } }],
+    };
+    const eligibleClause = {
+      $and: [{ unsubscribedAt: null }, { emailNormalized: { $nin: suppressedMailboxes } }],
+    };
+    if (suppressionValue === 'suppressed') filters.suppression = suppressedClause;
+    if (suppressionValue === 'eligible') filters.suppression = eligibleClause;
+
+    const matchExcept = (skipKey?: keyof typeof filters): Record<string, unknown> => {
+      const clauses = (Object.keys(filters) as Array<keyof typeof filters>)
+        .filter((key) => key !== skipKey && filters[key])
+        .map((key) => filters[key] as Record<string, unknown>);
+      return clauses.length ? { $and: [base, ...clauses] } : base;
+    };
+    const query = matchExcept();
 
     const sortKey = typeof sort === 'string' && sort.trim() ? sort.trim() : 'createdAt';
     const sortField = SORT_FIELDS[sortKey];
@@ -499,14 +579,21 @@ export const listMarketingLeads = async (req: Request, res: Response) => {
     }
     const sortDirection = directionValue === 'asc' ? 1 : -1;
 
-    const [rows, total] = await Promise.all([
-      MarketingLead.find(query)
-        .sort({ [sortField]: sortDirection, _id: sortDirection })
-        .skip(skip)
-        .limit(limitNumber)
-        .lean(),
-      MarketingLead.countDocuments(query),
-    ]);
+    const suppressionMatch = matchExcept('suppression');
+    const [rows, total, countryFacet, localeFacet, serviceFacet, eligibleCount, suppressedCount] =
+      await Promise.all([
+        MarketingLead.find(query)
+          .sort({ [sortField]: sortDirection, _id: sortDirection })
+          .skip(skip)
+          .limit(limitNumber)
+          .lean(),
+        MarketingLead.countDocuments(query),
+        leadFacetCounts(matchExcept('country'), 'country'),
+        leadFacetCounts(matchExcept('locale'), 'locale'),
+        leadFacetCounts(matchExcept('service'), 'serviceKeys'),
+        MarketingLead.countDocuments({ $and: [suppressionMatch, eligibleClause] }),
+        MarketingLead.countDocuments({ $and: [suppressionMatch, suppressedClause] }),
+      ]);
 
     const emails = rows
       .map((row) => String(row.emailNormalized || row.email || ''))
@@ -536,6 +623,12 @@ export const listMarketingLeads = async (req: Request, res: Response) => {
           limit: limitNumber,
           total,
           totalPages: Math.max(1, Math.ceil(total / limitNumber)),
+        },
+        facets: {
+          country: countryFacet,
+          locale: localeFacet,
+          service: serviceFacet,
+          suppression: { eligible: eligibleCount, suppressed: suppressedCount },
         },
       },
     });
