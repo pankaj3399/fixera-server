@@ -1,0 +1,101 @@
+import { Types } from "mongoose";
+
+/**
+ * Renovation is an RFQ-only category with an intake meeting (Notion task
+ * "Renovation RFQ"). The project links three teams to durations:
+ * - intake team (intakeMeeting.resources): intake duration + intake buffer,
+ *   blocked once the RFQ is submitted;
+ * - planning team (renovationPlanning.resources): the quotation's preparation
+ *   time, shown in their calendars once the quotation is accepted and paid,
+ *   without blocking their availability;
+ * - execution team (resources): the quotation's execution + buffer, planned
+ *   by the schedule engine after preparation (FT3-19y).
+ * With offline planning (fixeraManaged false) the professional plans in their
+ * own system and blocks resources by hand: Fixtract plans no preparation or
+ * execution, only the intake.
+ */
+
+type Duration = { value: number; unit: "hours" | "days" };
+
+/** Booking statuses reached only after the customer paid (first milestone or in full). */
+export const PAID_BOOKING_STATUSES = [
+  "booked",
+  "rescheduling_requested",
+  "in_progress",
+  "professional_completed",
+  "completed",
+] as const;
+
+/** An intake stays on the intake team's calendars unless the RFQ ended without one. */
+export const INTAKE_RELEASED_STATUSES = ["cancelled", "refunded"] as const;
+
+export const isRenovationProject = (project: any): boolean =>
+  String(project?.category || "").trim().toLowerCase() === "renovation";
+
+/** True when the professional plans this renovation offline and blocks resources manually. */
+export const isOfflineRenovationPlanning = (project: any): boolean =>
+  isRenovationProject(project) && project?.renovationPlanning?.fixeraManaged !== true;
+
+const validObjectIds = (values: unknown): Types.ObjectId[] => {
+  const seen = new Set<string>();
+  const ids: Types.ObjectId[] = [];
+  for (const value of Array.isArray(values) ? values : []) {
+    const id = String((value as any)?._id ?? value ?? "");
+    if (!Types.ObjectId.isValid(id) || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(new Types.ObjectId(id));
+  }
+  return ids;
+};
+
+const positiveDuration = (value: unknown, unit: unknown): Duration | null => {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric <= 0) return null;
+  if (unit !== "hours" && unit !== "days") return null;
+  return { value: numeric, unit };
+};
+
+/**
+ * Intake team and durations for the booked package, or null when the project
+ * is not a renovation or has no intake team or intake duration. The intake
+ * buffer has no unit of its own: it uses the intake duration's unit.
+ */
+export const getRenovationIntakePlan = (project: any, subprojectIndex?: number) => {
+  if (!isRenovationProject(project)) return null;
+  const resources = validObjectIds(project?.intakeMeeting?.resources);
+  if (resources.length === 0) return null;
+  const subprojects = Array.isArray(project?.subprojects) ? project.subprojects : [];
+  const subproject = subprojects[typeof subprojectIndex === "number" ? subprojectIndex : 0];
+  const intake = subproject?.intakeDuration;
+  const execution = positiveDuration(intake?.value, intake?.unit || "hours");
+  if (!execution) return null;
+  const buffer = positiveDuration(intake?.buffer, execution.unit) || { value: 0, unit: "hours" as const };
+  return {
+    resources,
+    durationOverride: {
+      execution,
+      preparation: { value: 0, unit: "hours" as const },
+      buffer,
+    },
+  };
+};
+
+/** Planning team that sees the quotation's preparation time (Fixtract-managed planning only). */
+export const getRenovationPlanningResources = (project: any): Types.ObjectId[] =>
+  isRenovationProject(project) && project?.renovationPlanning?.fixeraManaged === true
+    ? validObjectIds(project?.renovationPlanning?.resources)
+    : [];
+
+/** Window [start, end) an intake occupies on the intake team's calendars, buffer included. */
+export const intakeBlockedInterval = (intake: any): { start: Date; end: Date } | null => {
+  const start = intake?.startDate ? new Date(intake.startDate) : null;
+  const endValue = intake?.bufferEndDate || intake?.endDate;
+  const end = endValue ? new Date(endValue) : null;
+  if (!start || !end || Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) {
+    return null;
+  }
+  return { start, end };
+};
+
+export const isPaidBookingStatus = (status: unknown): boolean =>
+  (PAID_BOOKING_STATUSES as readonly string[]).includes(String(status));

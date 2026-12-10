@@ -54,6 +54,7 @@ import {
 import { contentLocaleOf, loadContentTranslations } from "../../utils/contentTranslation/localize";
 import { collectProjectTexts, collectVatQuestionTexts } from "../../utils/contentTranslation/texts";
 import { requestProjectContentTranslation } from "../../utils/contentTranslation/sources";
+import { isRenovationProject } from "../../utils/renovationPlanning";
 // import { seedServiceCategories } from '../../scripts/seedProject';
 
 /**
@@ -2098,6 +2099,26 @@ export const submitProject = async (req: Request, res: Response) => {
         message: "At least one team resource is required for scheduling",
         checkedAt: new Date(),
       });
+    }
+
+    // Renovation is RFQ-only, with an intake team planned after each RFQ.
+    if (isRenovationProject(project)) {
+      if (project.subprojects.some((subproject: any) => subproject?.pricing?.type !== "rfq")) {
+        qualityChecks.push({
+          category: "pricing",
+          status: "failed" as const,
+          message: "Renovation packages must be priced on request (RFQ)",
+          checkedAt: new Date(),
+        });
+      }
+      if (!project.intakeMeeting?.resources?.length) {
+        qualityChecks.push({
+          category: "resources",
+          status: "failed" as const,
+          message: "At least one intake meeting resource is required for renovation",
+          checkedAt: new Date(),
+        });
+      }
     }
 
     const failedChecks = qualityChecks.filter(
