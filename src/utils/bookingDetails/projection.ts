@@ -723,8 +723,12 @@ const buildPayments = async (params: {
       || str(baseTransferFallback?.transferCurrency)
       || currency;
     // Stored in minor units of the transfer currency (see paymentFacts).
+    // Round 6 A: a payout above its charge is two transfers; the professional
+    // received both (the charge-funded one and the platform-funded top-up).
+    const sentMinor = num(payment.transferAmount) ?? num(baseTransferFallback?.transferAmount);
+    const topUpMinor = num(payment.balanceTopUpAmount) ?? num(baseTransferFallback?.balanceTopUpAmount);
     const transferAmount = transferAmountInMajorUnits(
-      num(payment.transferAmount) ?? num(baseTransferFallback?.transferAmount),
+      sentMinor != null ? sentMinor + (topUpMinor ?? 0) : null,
       transferCurrency,
     );
     const transferAttemptedAt = iso(payment.transferAttemptedAt)
@@ -820,7 +824,8 @@ const buildPayments = async (params: {
     if (!entry) return;
     if (str(entry.paymentIntentId) && paymentRows.some((payment) => str(payment.stripePaymentIntentId) === str(entry.paymentIntentId))) return;
     const currency = str(entry.currency) || str(booking.payment?.currency) || str(quoteCurrency) || 'EUR';
-    const transferAmount = num(milestone.payoutTransferAmount);
+    const sentMinor = num(milestone.payoutTransferAmount);
+    const transferAmount = sentMinor != null ? sentMinor + (num(milestone.payoutTopUpAmount) ?? 0) : null;
     const transferCurrency = str(milestone.payoutTransferCurrency) || currency;
     // Discount detail is customer-only history (never in __milestoneCharges).
     const discountEntry = viewerRole === 'customer' && Array.isArray(booking.paymentDiscountLedger)

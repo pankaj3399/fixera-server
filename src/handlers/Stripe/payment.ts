@@ -1542,6 +1542,23 @@ const paidMilestonePayouts = async (booking: any): Promise<MilestonePayoutEntry[
 };
 
 /**
+ * Round 6 A: split a payout (minor units) so its charge funds what it can and
+ * only the rest comes from the platform balance. The platform balance only
+ * holds AVAILABLE funds, while a charge's own funds can be transferred at
+ * once with `source_transaction`. `recordedTopUp` is a top-up already sent
+ * for this payout; it is never sent again. Null when that top-up already
+ * covers the whole payout.
+ */
+export const splitPayoutChargeFirst = (amount: number, chargeLeft: number, recordedTopUp = 0):
+  { fromCharge: number; topUp: number; sourceCharge: boolean } | null => {
+  const rest = amount - Math.max(0, recordedTopUp);
+  if (!(rest > 0)) return null;
+  if (rest <= chargeLeft) return { fromCharge: rest, topUp: 0, sourceCharge: true };
+  if (chargeLeft > 0) return { fromCharge: chargeLeft, topUp: rest - chargeLeft, sourceCharge: true };
+  return { fromCharge: rest, topUp: 0, sourceCharge: false };
+};
+
+/**
  * Transfer one earlier milestone's payout from its own charge. Returns the
  * gross actually paid out.
  *
@@ -1602,19 +1619,70 @@ const transferEarlierMilestonePayout = async (
     }
     await booking.save();
   }
-  // 13B round 5: a payout above its charge (platform-funded discounts plus
-  // the supplier VAT) is funded from the platform balance; a transfer tied to
-  // the charge cannot exceed it.
-  const chargeSettled = Number(milestone.payoutPendingSettled);
-  const fromCharge = !(Number.isFinite(chargeSettled) && chargeSettled >= 0
-    && milestone.payoutPendingSettled != null && amount > chargeSettled);
+  // 13B round 5 / round 6 A: a payout above what is left of its charge
+  // (platform-funded discounts plus the supplier VAT, or a refund) is split:
+  // the charge funds what it can, the rest is a separate top-up from the
+  // platform balance (the whole payout used to go there and failed without
+  // available funds). A recorded top-up is never sent again.
+  const storedCapacity = booking.get(`milestonePayments.${entry.index}.payoutPendingSettled`);
+  const chargeSettled = Number(storedCapacity);
+  const knownCapacity = storedCapacity != null && Number.isFinite(chargeSettled) && chargeSettled >= 0;
+  const recordedTopUp = milestone.payoutTopUpTransferId
+    && String(milestone.payoutTopUpCurrency || '').toLowerCase() === currency
+    ? Math.max(0, Number(milestone.payoutTopUpAmount) || 0) : 0;
+  const split = knownCapacity
+    ? splitPayoutChargeFirst(amount, chargeSettled, recordedTopUp)
+    : { fromCharge: amount - recordedTopUp, topUp: 0, sourceCharge: true };
+  if (!split || !(split.fromCharge > 0)) throw new Error(`Milestone ${entry.index} top-up already covers its payout`);
+  const clearRejectedAttempt = async () => {
+    booking.set(`milestonePayments.${entry.index}.payoutPendingAmount`, undefined);
+    booking.set(`milestonePayments.${entry.index}.payoutPendingCurrency`, undefined);
+    booking.set(`milestonePayments.${entry.index}.payoutPendingGross`, undefined);
+    booking.set(`milestonePayments.${entry.index}.payoutPendingVat`, undefined);
+    booking.set(`milestonePayments.${entry.index}.payoutPendingDestination`, undefined);
+    booking.set(`milestonePayments.${entry.index}.payoutPendingSettled`, undefined);
+    booking.set(`milestonePayments.${entry.index}.payoutAttempt`, attempt + 1);
+    await booking.save().catch((saveError: any) => {
+      console.error(`[PAYOUT] Could not clear the rejected milestone ${entry.index} payout attempt for booking ${booking._id}:`, saveError?.message || saveError);
+    });
+  };
+  if (split.topUp > 0) {
+    try {
+      const topUp = await stripe.transfers.create({
+        amount: split.topUp,
+        currency,
+        destination,
+        metadata: {
+          ...buildTransferMetadata(
+            booking._id.toString(),
+            booking.bookingNumber || '',
+            '',
+            STRIPE_CONFIG.environment as 'production' | 'test'
+          ),
+          type: 'milestone_payout_top_up',
+          milestoneIndex: String(entry.index),
+          paymentIntentId: entry.intentId,
+        },
+        description: `Payout for Booking #${booking.bookingNumber} (milestone ${entry.index + 1}, platform-funded part)`,
+      }, {
+        idempotencyKey: `milestone-payout-top-up:${booking._id}:${entry.intentId}:${split.topUp}:attempt-${attempt}`,
+      });
+      booking.set(`milestonePayments.${entry.index}.payoutTopUpTransferId`, topUp.id);
+      booking.set(`milestonePayments.${entry.index}.payoutTopUpAmount`, recordedTopUp + split.topUp);
+      booking.set(`milestonePayments.${entry.index}.payoutTopUpCurrency`, currency.toUpperCase());
+      await booking.save();
+    } catch (topUpError: any) {
+      if (topUpError?.type === 'StripeInvalidRequestError') await clearRejectedAttempt();
+      throw topUpError;
+    }
+  }
   let transfer: Stripe.Transfer;
   try {
     transfer = await stripe.transfers.create({
-      amount,
+      amount: split.fromCharge,
       currency,
       destination,
-      ...(fromCharge ? { source_transaction: chargeId } : {}),
+      ...(split.sourceCharge ? { source_transaction: chargeId } : {}),
       metadata: {
         ...buildTransferMetadata(
           booking._id.toString(),
@@ -1628,28 +1696,20 @@ const transferEarlierMilestonePayout = async (
       },
       description: `Payout for Booking #${booking.bookingNumber} (milestone ${entry.index + 1})`,
     }, {
-      idempotencyKey: `milestone-payout:${booking._id}:${entry.intentId}:attempt-${attempt}`,
+      // A split payout gets its own key: an attempt stored before the split
+      // existed sent the whole amount under the plain key.
+      idempotencyKey: `milestone-payout:${booking._id}:${entry.intentId}:attempt-${attempt}${knownCapacity && amount > chargeSettled ? ':split' : ''}`,
     });
   } catch (transferError: any) {
     // Definitively rejected: the next retry recomputes under a new identity.
     // Any other failure keeps the stored attempt, which may have succeeded.
-    if (transferError?.type === 'StripeInvalidRequestError') {
-      booking.set(`milestonePayments.${entry.index}.payoutPendingAmount`, undefined);
-      booking.set(`milestonePayments.${entry.index}.payoutPendingCurrency`, undefined);
-      booking.set(`milestonePayments.${entry.index}.payoutPendingGross`, undefined);
-      booking.set(`milestonePayments.${entry.index}.payoutPendingVat`, undefined);
-      booking.set(`milestonePayments.${entry.index}.payoutPendingDestination`, undefined);
-      booking.set(`milestonePayments.${entry.index}.payoutPendingSettled`, undefined);
-      booking.set(`milestonePayments.${entry.index}.payoutAttempt`, attempt + 1);
-      await booking.save().catch((saveError: any) => {
-        console.error(`[PAYOUT] Could not clear the rejected milestone ${entry.index} payout attempt for booking ${booking._id}:`, saveError?.message || saveError);
-      });
-    }
+    if (transferError?.type === 'StripeInvalidRequestError') await clearRejectedAttempt();
     throw transferError;
   }
   const now = new Date();
   booking.set(`milestonePayments.${entry.index}.payoutTransferId`, transfer.id);
-  booking.set(`milestonePayments.${entry.index}.payoutTransferAmount`, amount);
+  // The charge-funded transfer; a platform-funded part is payoutTopUpAmount.
+  booking.set(`milestonePayments.${entry.index}.payoutTransferAmount`, split.fromCharge);
   booking.set(`milestonePayments.${entry.index}.payoutTransferCurrency`, currency.toUpperCase());
   booking.set(`milestonePayments.${entry.index}.payoutGross`, gross);
   booking.set(`milestonePayments.${entry.index}.payoutVat`, vat);
@@ -1681,6 +1741,10 @@ const recordMilestonePayoutOnPaymentRow = async (booking: any, index: number, ch
     transferAmount: milestone.payoutTransferAmount,
     transferCurrency: milestone.payoutTransferCurrency,
     transferredAt: milestone.payoutTransferredAt,
+    ...(milestone.payoutTopUpTransferId ? {
+      balanceTopUpTransferId: milestone.payoutTopUpTransferId,
+      balanceTopUpAmount: milestone.payoutTopUpAmount,
+    } : {}),
   };
   // A row a refund request partly refunded keeps that status (round 6 F).
   await Payment.updateOne(
@@ -2136,19 +2200,11 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
           && String(booking.payment.balanceTopUpCurrency || '').toLowerCase() === transferCurrency
           ? Math.max(0, Number(booking.payment.balanceTopUpAmount) || 0)
           : 0;
-        const fromCharge = transferAmount - recordedTopUp;
-        if (!(fromCharge > 0)) {
-          throw new Error('The recorded platform top-up already covers this payout');
-        }
-        if (fromCharge <= chargeLeft) {
-          transferAmount = fromCharge;
-        } else if (chargeLeft > 0) {
-          balanceTopUp = fromCharge - chargeLeft;
-          transferAmount = chargeLeft;
-        } else {
-          transferAmount = fromCharge;
-          sourceTransaction = undefined;
-        }
+        const split = splitPayoutChargeFirst(transferAmount, chargeLeft, recordedTopUp);
+        if (!split) throw new Error('The recorded platform top-up already covers this payout');
+        transferAmount = split.fromCharge;
+        balanceTopUp = split.topUp;
+        if (!split.sourceCharge) sourceTransaction = undefined;
       } catch (chargeInspectError: any) {
         return {
           success: false,

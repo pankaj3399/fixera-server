@@ -109,6 +109,10 @@ export interface IBookingMilestone extends IQuotationMilestone {
    */
   refundedAmount?: number;
   refundedNetAmount?: number;
+  /** Round 6 A: the platform-funded part of this milestone's payout (minor units). */
+  payoutTopUpTransferId?: string;
+  payoutTopUpAmount?: number;
+  payoutTopUpCurrency?: string;
   refundOperationKeys?: string[];
   stripeClientSecret?: string;
   startedAt?: Date;
@@ -1204,6 +1208,9 @@ const BookingSchema = new Schema({
     payoutReversedTransferIds: { type: [String], default: undefined },
     refundedAmount: { type: Number, min: 0 },
     refundedNetAmount: { type: Number, min: 0 },
+    payoutTopUpTransferId: { type: String },
+    payoutTopUpAmount: { type: Number, min: 0 },
+    payoutTopUpCurrency: { type: String },
     refundOperationKeys: { type: [String], default: undefined },
     stripeClientSecret: { type: String },
     startedAt: { type: Date },

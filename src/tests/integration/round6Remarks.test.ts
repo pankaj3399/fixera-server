@@ -464,4 +464,40 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     // Before: stripeTransferId became tr_1, then the payout was marked failed.
     expect(stored.payment).toMatchObject({ stripeTransferId: 'tr_2', transferStatus: 'succeeded' });
   });
+  it('A: an earlier milestone payout above what is left of its charge is split charge first, then a platform top-up', async () => {
+    stripeMocks.supplierVat = { rate: 21, reverseCharge: false };
+    const id = await seedMilestoneBooking(
+      [
+        { status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_m0', stripePaymentIntentId: 'pi_m0' },
+        { status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_m1', stripePaymentIntentId: 'pi_m1' },
+        { status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_m2', stripePaymentIntentId: 'pi_m2' },
+      ],
+      { status: 'authorized', milestoneIndex: 2, stripePaymentIntentId: 'pi_m2', stripeChargeId: 'ch_m2' },
+      { status: 'completed' },
+    );
+    for (const index of [0, 1, 2]) await milestoneRow(id, index, { status: 'authorized', stripePaymentIntentId: `pi_m${index}` });
+    stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => ({ id: intentId, latest_charge: { id: intentId.replace('pi_', 'ch_') } }));
+    // 265.50 of the Voorschot's 665.50 charge went back to the customer: 400.00
+    // is left of it for its 605.00 payout.
+    stripeMocks.chargeRetrieve.mockImplementation(async (chargeId: string) => ({
+      ...charge(chargeId, 66550), amount: 66550, amount_refunded: chargeId === 'ch_m0' ? 26550 : 0,
+    }));
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: true });
+    // Before: the whole 605.00 of the Voorschot went to the platform balance
+    // in one transfer without its charge.
+    expect(stripeMocks.transferCreate.mock.calls.map(([params]) => [params.metadata?.type, params.source_transaction ?? null, params.amount]))
+      .toEqual([
+        ['milestone_payout_top_up', null, 20500],
+        ['milestone_payout', 'ch_m0', 40000],
+        ['milestone_payout', 'ch_m1', 60500],
+        [expect.any(String), 'ch_m2', 60500],
+      ]);
+    const stored: any = await Booking.findById(id).lean();
+    expect(stored.milestonePayments[0]).toMatchObject({
+      payoutTopUpTransferId: 'tr_1', payoutTopUpAmount: 20500, payoutTopUpCurrency: 'EUR',
+      payoutTransferId: 'tr_2', payoutTransferAmount: 40000,
+    });
+    const row: any = await Payment.findOne({ booking: id, milestoneIndex: 0 }).lean();
+    expect(row).toMatchObject({ transferStatus: 'succeeded', balanceTopUpTransferId: 'tr_1', balanceTopUpAmount: 20500 });
+  });
 });
