@@ -826,6 +826,8 @@ export const en = {
   "professional.we_couldnt_upload_video_try_again": "We couldn't upload the video. Please try again.",
   "project.at_least_one_subproject_pricing_variation": "At least one subproject/pricing variation is required",
   "project.at_least_one_team_resource_required": "At least one team resource is required for scheduling",
+  "project.at_least_one_intake_resource_required": "At least one intake meeting resource is required for renovation",
+  "project.renovation_requires_rfq_pricing": "Renovation packages must be priced on request (RFQ)",
   "project.category_not_found": "Category not found",
   "project.changes_approved_automatically": "Changes approved automatically",
   "project.changes_submitted_admin_review": "Changes submitted for admin review",

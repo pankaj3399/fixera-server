@@ -826,6 +826,8 @@ export const fr: Record<MessageKey, string> = {
   "professional.we_couldnt_upload_video_try_again": "Nous n'avons pas pu téléverser la vidéo. Veuillez réessayer.",
   "project.at_least_one_subproject_pricing_variation": "Au moins un sous-projet/une variante de prix est requis",
   "project.at_least_one_team_resource_required": "Au moins une ressource d'équipe est requise pour la planification",
+  "project.at_least_one_intake_resource_required": "Au moins une personne pour la visite sur place est requise pour la rénovation",
+  "project.renovation_requires_rfq_pricing": "Les forfaits de rénovation doivent être tarifés sur devis (RFQ)",
   "project.category_not_found": "Catégorie introuvable",
   "project.changes_approved_automatically": "Modifications approuvées automatiquement",
   "project.changes_submitted_admin_review": "Modifications soumises pour examen par l'administrateur",
