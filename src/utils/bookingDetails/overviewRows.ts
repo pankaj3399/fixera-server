@@ -337,8 +337,14 @@ export function recordedBookingRefund(payment: any, ledger: OverviewRefundLedger
  * loadMilestonePayoutSummaries.
  */
 export type MilestonePayoutSummary = {
-  /** Sum of every paid milestone's professional payout (excl. VAT). */
+  /** Sum of every paid milestone's professional payout (excl. VAT), before refunds. */
   payout: number;
+  /**
+   * The same sum after refunds (round 6 G follow-up): each milestone's payout
+   * minus the net of what was refunded on its charge. Optional for callers
+   * built before it existed; `payout` is used then.
+   */
+  currentPayout?: number;
   /** Latest actual transfer date of any milestone; null before the first transfer. */
   payoutDate: string | null;
 };
@@ -404,10 +410,18 @@ export function buildSharedBookingsRow(
     : typeof payment?.professionalPayout === "number" && Number.isFinite(payment.professionalPayout)
     ? payment.professionalPayout
     : null;
-  // The table renders "payout − refund" on the professional basis: the
-  // refund's professional part (refund net of VAT, capped at the payout).
-  const payoutAmount = isProSide ? asMoney(recordedPayout, currency) : { amount: null, currency: null, source: "not_recorded" as const };
+  // The refund's professional part (refund net of VAT, capped at the payout).
   const professionalRefund = professionalRefundShare(payment, bookingRefund, recordedPayout);
+  // Round 6 G follow-up: the CURRENT payout, i.e. after refunds: what the
+  // professional is (or will be) paid. A milestone booking sums each
+  // milestone net of its own refund; a single checkout is its payout minus
+  // the refund's professional part.
+  const currentPayout = milestoneBooking && milestonePayout
+    ? milestonePayout.currentPayout ?? milestonePayout.payout
+    : recordedPayout != null
+    ? roundMoney(Math.max(0, recordedPayout - (professionalRefund ?? 0)))
+    : null;
+  const payoutAmount = isProSide ? asMoney(currentPayout, currency) : { amount: null, currency: null, source: "not_recorded" as const };
   const refundAmount = isProSide
     ? (professionalRefund != null ? asMoney(professionalRefund, currency) : { amount: null, currency: null, source: "not_recorded" as const })
     : asMoney(bookingRefund, currency);
@@ -457,8 +471,10 @@ export type BookingListOverview = Pick<SharedBookingsRow, "paidPrice" | "complet
  * `refundAmount` per viewer (round 6 C):
  * - customer: the cash returned, VAT included (what the customer got back);
  * - professional: the refund's part of the payout, excl. VAT (refund net of
- *   the customer VAT, capped at the payout), so "payoutAmount − refundAmount"
- *   is what the professional is paid, as on the self-bill.
+ *   the customer VAT, capped at the payout). Since the round 6 G follow-up
+ *   `payoutAmount` is already the payout after refunds (what the
+ *   professional is paid, as on the self-bill); `refundAmount` is shown
+ *   next to it and must not be subtracted again.
  */
 export function buildBookingListOverview(
   booking: any,

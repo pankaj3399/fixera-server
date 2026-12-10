@@ -439,14 +439,16 @@ describe('FT2-13 — quote bookings and refunded payouts in the bookings overvie
     // BK-26: 3,500 net / 4,235 incl. VAT, refunded in full.
     const full = buildSharedBookingsRow({ _id: 'b26', status: 'refunded',
       payment: { totalWithVat: 4235, currency: 'EUR', status: 'refunded', professionalPayout: 3500, refundAmount: 4235 } }, 'professional', EMPTY);
-    expect(full.payoutAmount.amount).toBe(3500);
+    // Round 6 G follow-up: payoutAmount is the payout after refunds (was 3500).
+    expect(full.payoutAmount.amount).toBe(0);
     expect(full.refundAmount.amount).toBe(3500);
     // BK-27: 1,400 net / 1,694 incl. VAT, 700 refunded → payout 821.49 as on SUP-2026-000003.
     const partial = buildSharedBookingsRow({ _id: 'b27', status: 'cancelled',
       payment: { totalWithVat: 1694, currency: 'EUR', status: 'partially_refunded', professionalPayout: 1400, refundAmount: 700 } }, 'professional', EMPTY);
-    expect(partial.payoutAmount.amount).toBe(1400);
+    // Round 6 G follow-up: the current payout itself (was 1400, with the
+    // table subtracting the refund).
+    expect(partial.payoutAmount.amount).toBe(821.49);
     expect(partial.refundAmount.amount).toBe(578.51);
-    expect(Math.round((partial.payoutAmount.amount! - partial.refundAmount.amount!) * 100) / 100).toBe(821.49);
   });
 });
 
@@ -458,7 +460,8 @@ describe('round 6 C/G: refund and payout in the bookings overview', () => {
       currency: 'EUR', status: 'partially_refunded', professionalPayout: 375, refundAmount: 250 } };
     const pro = buildSharedBookingsRow(bk150, 'professional', EMPTY);
     expect(pro.refundAmount.amount).toBe(250);
-    expect(pro.payoutAmount.amount! - pro.refundAmount.amount!).toBe(125);
+    // Round 6 G follow-up: the current payout, after the refund (was 375).
+    expect(pro.payoutAmount.amount).toBe(125);
     // At 21%: 250 incl. VAT is 206.61 off the payout.
     const vat = { ...bk150, payment: { ...bk150.payment, netAmount: 410.68, vatAmount: 86.24, totalWithVat: 496.92 } };
     expect(buildSharedBookingsRow(vat, 'professional', EMPTY).refundAmount.amount).toBe(206.61);
@@ -481,5 +484,15 @@ describe('round 6 C/G: refund and payout in the bookings overview', () => {
     expect(buildBookingListOverview(booking, 'professional', EMPTY, 363).payoutAmount!.amount).toBe(90);
     // Customers never get payout facts.
     expect(buildBookingListOverview(booking, 'customer', EMPTY, 363, summary).payoutAmount).toBeUndefined();
+  });
+
+  it('round 6 G follow-up: a milestone booking shows the current payout, after each milestone\'s refund', () => {
+    const booking = { _id: 'm2', status: 'cancelled', milestonePayments: [{ status: 'paid' }, { status: 'paid' }],
+      payment: { totalWithVat: 363, netAmount: 300, vatAmount: 63, currency: 'EUR', status: 'partially_refunded', milestoneIndex: 1,
+        professionalPayout: 300, refundAmount: 363 } };
+    const overview = buildBookingListOverview(booking, 'professional', EMPTY, 605,
+      { payout: 500, currentPayout: 169.42, payoutDate: null });
+    // Before: 500, the payout before refunds.
+    expect(overview.payoutAmount).toEqual({ amount: 169.42, currency: 'EUR', source: 'recorded' });
   });
 });

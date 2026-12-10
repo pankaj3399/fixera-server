@@ -409,4 +409,25 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     // The legacy rule would match an untagged charge of the same amount.
     expect(await reconcileMilestonePayments(String(id))).toMatchObject({ recorded: [], reopened: [1] });
   });
+  // ── G follow-up: the current payout (after refunds) ────────────────────────
+  it('G: the milestone payout summary is the payout after each milestone\'s refund', async () => {
+    const { loadMilestonePayoutSummaries } = await import('../../utils/paymentRefundLedger');
+    const id = await insertBooking({
+      status: 'cancelled',
+      quote: { amount: 500, currency: 'EUR', description: 'Kitchen' },
+      milestonePayments: [
+        { title: 'Voorschot', amount: 200, order: 0, dueCondition: 'on_start', status: 'paid', workStatus: 'completed',
+          paidStripePaymentIntentId: 'pi_v0', refundedAmount: 37, refundedNetAmount: 30.58 },
+        { title: 'Phase 1', amount: 300, order: 1, dueCondition: 'on_milestone_start', status: 'paid', workStatus: 'in_progress',
+          paidStripePaymentIntentId: 'pi_p1' },
+      ],
+      payment: { status: 'partially_refunded', currency: 'EUR', milestoneIndex: 1, stripePaymentIntentId: 'pi_p1',
+        netAmount: 300, vatAmount: 63, totalWithVat: 363, professionalPayout: 300, refundAmount: 363 },
+      paymentDiscountLedger: [{ paymentIntentId: 'pi_v0', milestoneIndex: 0, netAmount: 200, vatAmount: 42, totalWithVat: 242,
+        professionalPayout: 200, recordedAt: new Date() }],
+    });
+    const summary = (await loadMilestonePayoutSummaries([id])).get(String(id));
+    // 200 - 30.58 (Voorschot) + 300 - 300 (Phase 1 refunded in full). Before: no current payout, only 500.
+    expect(summary).toMatchObject({ payout: 500, currentPayout: 169.42 });
+  });
 });

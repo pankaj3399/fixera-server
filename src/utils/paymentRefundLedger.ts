@@ -190,20 +190,34 @@ export const loadSettledMilestoneTotals = async (
  * and the latest actual transfer date of any milestone. Bookings without a
  * paid milestone with a recorded payout are absent from the map.
  */
+/** The current checkout's refund net of the customer VAT, capped at its payout. */
+const currentRefundNet = (payment: any, payout: number): number => {
+  const refund = Number(payment?.refundAmount);
+  if (!(refund > 0)) return 0;
+  const total = Number(payment?.totalWithVat);
+  const net = payment?.netAmount != null && Number.isFinite(Number(payment.netAmount))
+    ? Number(payment.netAmount)
+    : Number(payment?.totalWithVat) - Number(payment?.vatAmount);
+  const refundNet = Number.isFinite(net) && total > 0 && net > 0 && net <= total ? refund * (net / total) : refund;
+  return Math.min(payout, refundNet);
+};
+
 export const loadMilestonePayoutSummaries = async (
   bookingIds: Array<Types.ObjectId | string>,
-): Promise<Map<string, { payout: number; payoutDate: string | null }>> => {
+): Promise<Map<string, { payout: number; currentPayout: number; payoutDate: string | null }>> => {
   const ids = [...new Set(bookingIds.map((id) => String(id)))].filter((id) => Types.ObjectId.isValid(id));
-  const summaries = new Map<string, { payout: number; payoutDate: string | null }>();
+  const summaries = new Map<string, { payout: number; currentPayout: number; payoutDate: string | null }>();
   if (ids.length === 0) return summaries;
   const { default: Booking } = await import('../models/booking');
   const rows = await Booking.find({ _id: { $in: ids.map((id) => new Types.ObjectId(id)) }, 'milestonePayments.0': { $exists: true } })
-    .select('_id milestonePayments payment.milestoneIndex payment.stripePaymentIntentId payment.professionalPayout payment.transferredAt +paymentDiscountLedger')
+    .select('_id milestonePayments payment.milestoneIndex payment.stripePaymentIntentId payment.professionalPayout payment.transferredAt'
+      + ' payment.refundAmount payment.totalWithVat payment.netAmount payment.vatAmount +paymentDiscountLedger')
     .lean();
   for (const row of rows as any[]) {
     const ledger: any[] = Array.isArray(row.paymentDiscountLedger) ? row.paymentDiscountLedger : [];
     const currentIntent = row.payment?.stripePaymentIntentId;
     let payout = 0;
+    let currentPayout = 0;
     let counted = 0;
     let latest = 0;
     (row.milestonePayments || []).forEach((milestone: any, index: number) => {
@@ -217,6 +231,12 @@ export const loadMilestonePayoutSummaries = async (
       if (Number.isFinite(share) && share > 0) {
         payout += share;
         counted += 1;
+        // Round 6 G follow-up: the payout as it stands after refunds. An
+        // earlier milestone loses the net of its own refund; the current
+        // checkout loses its refund net of the customer VAT (as on the
+        // self-bill), never more than its payout.
+        const refundedNet = isCurrent ? currentRefundNet(row.payment, share) : Number(milestone.refundedNetAmount) || 0;
+        currentPayout += Math.max(0, share - refundedNet);
       }
       const transferredAt = isCurrent ? row.payment?.transferredAt ?? milestone.payoutTransferredAt : milestone.payoutTransferredAt;
       const time = transferredAt ? new Date(transferredAt).getTime() : NaN;
@@ -225,6 +245,7 @@ export const loadMilestonePayoutSummaries = async (
     if (counted === 0) continue;
     summaries.set(String(row._id), {
       payout: Math.round((payout + Number.EPSILON) * 100) / 100,
+      currentPayout: Math.round((currentPayout + Number.EPSILON) * 100) / 100,
       payoutDate: latest > 0 ? new Date(latest).toISOString() : null,
     });
   }
