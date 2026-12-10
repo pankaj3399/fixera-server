@@ -36,6 +36,12 @@ export interface IIntakeMeeting {
 
 export interface IRenovationPlanning {
   fixeraManaged: boolean;
+  /**
+   * The planning mode the professional chose in the wizard. Absent on
+   * projects saved before the choice existed: those stay Fixtract-managed,
+   * whatever the old `fixeraManaged` default stored.
+   */
+  mode?: "fixtract" | "offline";
   resources: string[];
 }
 
@@ -346,6 +352,7 @@ const IntakeMeetingSchema = new Schema<IIntakeMeeting>({
 // Renovation Planning Schema
 const RenovationPlanningSchema = new Schema<IRenovationPlanning>({
   fixeraManaged: { type: Boolean, default: false },
+  mode: { type: String, enum: ["fixtract", "offline"] },
   resources: [{ type: String }],
 });
 

@@ -228,8 +228,21 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
     expect(validation.valid, (validation as any).reason).toBe(true);
   });
 
+  it('keeps planning a legacy project whose fixeraManaged is the old default false (no explicit mode)', async () => {
+    // Saved before the planning choice existed: the model stored fixeraManaged
+    // false by default, and the engine planned it anyway. Nothing flips.
+    await Project.collection.updateOne({ _id: renovation }, { $set: { renovationPlanning: { fixeraManaged: false, resources: [String(planner)] } } });
+    const booking = await acceptedQuoteBooking();
+    const update = await buildScheduleUpdatePayload({ booking, scheduledStartDate: '2027-01-06' });
+    expect(update.success, JSON.stringify(update)).toBe(true);
+    const data = (update as any).data;
+    expect(new Date(data.scheduledExecutionEndDate).toISOString().slice(0, 10)).toBe('2027-01-08');
+    expect((data.assignedTeamMembers || []).map(String)).toEqual([String(executor)]);
+    expect(data.preparationSchedule.resources.map(String)).toEqual([String(planner)]);
+  });
+
   it('offline planning: the intake is still planned, but Fixtract plans no preparation or execution', async () => {
-    await Project.collection.updateOne({ _id: renovation }, { $set: { 'renovationPlanning.fixeraManaged': false } });
+    await Project.collection.updateOne({ _id: renovation }, { $set: { 'renovationPlanning.fixeraManaged': false, 'renovationPlanning.mode': 'offline' } });
     const rfq = await submitRfq();
     expect(rfq.statusCode, JSON.stringify(rfq.body)).toBe(201);
     expect((await Booking.findById(rfq.body.booking._id).lean() as any).intakeSchedule.resources.map(String)).toEqual([String(intakeMember)]);

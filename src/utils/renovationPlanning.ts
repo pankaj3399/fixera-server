@@ -10,9 +10,9 @@ import { Types } from "mongoose";
  *   without blocking their availability;
  * - execution team (resources): the quotation's execution + buffer, planned
  *   by the schedule engine after preparation (FT3-19y).
- * With offline planning (fixeraManaged false) the professional plans in their
- * own system and blocks resources by hand: Fixtract plans no preparation or
- * execution, only the intake.
+ * With offline planning (renovationPlanning.mode "offline") the professional
+ * plans in their own system and blocks resources by hand: Fixtract plans no
+ * preparation or execution, only the intake.
  */
 
 type Duration = { value: number; unit: "hours" | "days" };
@@ -32,9 +32,14 @@ export const INTAKE_RELEASED_STATUSES = ["cancelled", "refunded"] as const;
 export const isRenovationProject = (project: any): boolean =>
   String(project?.category || "").trim().toLowerCase() === "renovation";
 
-/** True when the professional plans this renovation offline and blocks resources manually. */
+/**
+ * True when the professional chose offline planning and blocks resources by
+ * hand. Only an explicit choice counts: `fixeraManaged` defaulted to false
+ * long before it changed anything, so a project without `mode` (saved before
+ * the choice existed) keeps the engine planning, as it always did.
+ */
 export const isOfflineRenovationPlanning = (project: any): boolean =>
-  isRenovationProject(project) && project?.renovationPlanning?.fixeraManaged !== true;
+  isRenovationProject(project) && project?.renovationPlanning?.mode === "offline";
 
 const validObjectIds = (values: unknown): Types.ObjectId[] => {
   const seen = new Set<string>();
@@ -82,7 +87,7 @@ export const getRenovationIntakePlan = (project: any, subprojectIndex?: number) 
 
 /** Planning team that sees the quotation's preparation time (Fixtract-managed planning only). */
 export const getRenovationPlanningResources = (project: any): Types.ObjectId[] =>
-  isRenovationProject(project) && project?.renovationPlanning?.fixeraManaged === true
+  isRenovationProject(project) && !isOfflineRenovationPlanning(project)
     ? validObjectIds(project?.renovationPlanning?.resources)
     : [];
 
