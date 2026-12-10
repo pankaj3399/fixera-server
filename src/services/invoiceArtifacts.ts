@@ -2698,6 +2698,15 @@ const retryRecordedPartialCredit = async (
   }
 };
 
+/** Whether a milestone row of this booking records a cash refund (not an extra cost). */
+const hasMilestoneRefundFacts = async (booking: any): Promise<boolean> => {
+  if (!booking?.milestonePayments?.length || booking.payment?.status === "refunded") return false;
+  const rows: any[] = await Payment.find({ booking: booking._id, milestoneIndex: { $ne: null }, "refunds.0": { $exists: true } })
+    .select("refunds").lean();
+  return (rows || []).some((row) => (row.refunds || []).some((refund: any) => refund.kind !== "extra_cost"
+    && !["failed", "canceled"].includes(String(refund.status)) && Number(refund.amount) > 0));
+};
+
 /**
  * Credit only refunds not yet represented by the issued invoice and credit
  * ledger. Each side has its own durable refund-fact key, so a retry completes
@@ -2709,16 +2718,33 @@ export async function ensurePartialRefundCreditArtifacts(
 ): Promise<"credited" | "generate" | "skip" | "busy"> {
   await clearStaleGenerationClaimsIfNeeded(bookingId);
   const existing = await Booking.findById(bookingId);
-  if (!existing?.payment || existing.payment.status !== "partially_refunded") return "skip";
-  if (!(Number(existing.payment.refundAmount) > 0)) return "skip";
-  if (!hasCustomerInvoiceArtifacts(existing.payment)) return "generate";
+  if (!existing?.payment) return "skip";
+  // Round 6 F: a refund request can refund only earlier milestones, each on
+  // its own charge, leaving the current checkout untouched (not "partially
+  // refunded"). Their refunds are on the milestone rows and are credited the
+  // same way once the invoice is issued.
+  const milestoneOnly = existing.payment.status !== "partially_refunded";
+  if (milestoneOnly) {
+    if (!(await hasMilestoneRefundFacts(existing))) return "skip";
+    // Not invoiced yet: the invoice is generated net of these refunds.
+    if (!hasCustomerInvoiceArtifacts(existing.payment)) return "skip";
+  } else {
+    if (!(Number(existing.payment.refundAmount) > 0)) return "skip";
+    if (!hasCustomerInvoiceArtifacts(existing.payment)) return "generate";
+  }
   const claimed = await claimCreditNoteGeneration(bookingId);
   if (!claimed) return "busy";
   try {
     const booking = await loadBookingForInvoice(bookingId);
-    if (!booking?.payment || booking.payment.status !== "partially_refunded") return "skip";
+    if (!booking?.payment) return "skip";
     const platform = await getPlatformParty();
     const facts = invoiceRefundFacts(booking);
+    if (booking.payment.status !== "partially_refunded"
+      && (!booking.milestonePayments?.length || booking.payment.status === "refunded" || !facts.length)) return "skip";
+    const latestFact = [...facts].filter(fact => fact.refundedAt)
+      .sort((a, b) => new Date(a.refundedAt as Date).getTime() - new Date(b.refundedAt as Date).getTime()).pop() as any;
+    const refundDate = booking.payment.refundedAt || latestFact?.refundedAt;
+    const refundReason = booking.payment.refundReason || latestFact?.reason;
     const cumulativeRefund = roundCreditMoney(facts.reduce((sum, fact) => sum + fact.amount, 0));
     const key = createHash("sha256").update(facts.map(fact => fact.key).sort().join("|")).digest("hex");
     const current = recordedInvoiceSettlementBasis(booking, platform);
@@ -2780,8 +2806,8 @@ export async function ensurePartialRefundCreditArtifacts(
       if (net + vat < 0.005) continue;
       const currency = booking.payment.currency || "EUR";
       const description = buildPartialRefundDescription({ amount: delta, currency,
-        date: booking.payment.refundedAt, reason: booking.payment.refundReason,
-        description: resolveInvoiceRefundDescription(booking, booking.payment.refundReason),
+        date: refundDate, reason: refundReason,
+        description: resolveInvoiceRefundDescription(booking, refundReason),
         timeZone: resolveBookingEmailTimeZone(booking as any, (booking as any).professional) });
       const artifact = await createManualInvoiceArtifact(bookingId, undefined, buildPartialRefundCreditInput({
         side, net, vat, vatRate: effectiveVatRateForCredit(net, vat, creditNominalVatRate(booking, side)),

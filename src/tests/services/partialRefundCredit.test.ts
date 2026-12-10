@@ -458,6 +458,62 @@ describe("ensurePartialRefundCreditArtifacts", () => {
     expect(mocks.peppol).not.toHaveBeenCalled();
   });
 
+  it("round 6 F: a refund of only an earlier milestone after the invoice credits it, UBL with its 21% VAT", async () => {
+    // The current checkout (Phase 1) was not refunded; the Voorschot was,
+    // on its own charge, after the invoice was issued.
+    const doc: any = baseBooking(basePayment({
+      status: "completed", refundAmount: undefined, refundReason: undefined, refundedAt: undefined,
+      milestoneIndex: 1, stripePaymentIntentId: "pi_p1", netAmount: 300, vatAmount: 63, totalWithVat: 363,
+      invoiceSettlementBasis: {
+        customer: { netAmount: 500, vatAmount: 105, totalWithVat: 605, refundAmount: 0 },
+        supplier: { netAmount: 500, vatAmount: 105, totalWithVat: 605, refundAmount: 0 },
+      },
+    }));
+    doc.milestonePayments = [
+      { title: "Voorschot", amount: 200, status: "paid", paidStripePaymentIntentId: "pi_v0" },
+      { title: "Phase 1", amount: 300, status: "paid", paidStripePaymentIntentId: "pi_p1" },
+    ];
+    const rows = [
+      { status: "refunded", milestoneIndex: 0, stripePaymentIntentId: "pi_v0", netAmount: 200, vatAmount: 42, vatRate: 21,
+        totalWithVat: 242, professionalPayout: 200,
+        refunds: [{ refundId: "re_m0", amount: 242, netAmount: 200, vatAmount: 42, reason: "Customer cancelled",
+          refundedAt: new Date("2026-12-01T00:00:00Z") }] },
+      { status: "completed", milestoneIndex: 1, stripePaymentIntentId: "pi_p1", netAmount: 300, vatAmount: 63, vatRate: 21,
+        totalWithVat: 363, professionalPayout: 300, refunds: [] },
+    ];
+    mocks.paymentFind.mockReturnValue(chainQuery(rows));
+    mocks.bookingFindById.mockImplementation(() => chainQuery(doc));
+    mocks.bookingUpdateOne.mockImplementation(applyBookingUpdate(doc));
+
+    // Before: "skip" (the current checkout was not partially refunded).
+    expect(await ensurePartialRefundCreditArtifacts("booking-1")).toBe("credited");
+    const xmls = mocks.upload.mock.calls.filter(call => String(call[1]).endsWith(".xml")).map(call => (call[0] as Buffer).toString());
+    expect(xmls).toHaveLength(2);
+    const fixXml = xmls.find((xml) => xml.includes("FIX-CN-")) || "";
+    expect(fixXml).toContain("FIX-2026-000001");
+    expect(fixXml).toContain('<cbc:TaxInclusiveAmount currencyID="EUR">-242.00</cbc:TaxInclusiveAmount>');
+    const subtotal = fixXml.match(/<cac:TaxSubtotal>([\s\S]*?)<\/cac:TaxSubtotal>/)?.[1] || "";
+    expect(subtotal).toContain("<cbc:Percent>21.00</cbc:Percent>");
+    expect(subtotal).toMatch(/<cbc:TaxableAmount[^>]*>-?200\.00</);
+    expect(subtotal).toMatch(/<cbc:TaxAmount[^>]*>-?42\.00</);
+    expect(fixXml).toContain("Customer cancelled");
+
+    // A retry never issues a second pair.
+    mocks.upload.mockClear();
+    expect(await ensurePartialRefundCreditArtifacts("booking-1")).toBe("credited");
+    expect(mocks.upload).not.toHaveBeenCalled();
+  });
+
+  it("round 6 F: an earlier milestone refund before the invoice exists issues no credit", async () => {
+    const doc: any = baseBooking(basePayment({ status: "authorized", refundAmount: undefined,
+      invoiceNumber: undefined, invoiceUrl: undefined, supplierInvoiceNumber: undefined, supplierInvoiceUrl: undefined }));
+    doc.milestonePayments = [{ title: "Voorschot", amount: 200, status: "paid" }, { title: "Phase 1", amount: 300, status: "paid" }];
+    mocks.paymentFind.mockReturnValue(chainQuery([{ status: "refunded", milestoneIndex: 0, refunds: [{ refundId: "re_m0", amount: 242 }] }]));
+    mocks.bookingFindById.mockImplementation(() => chainQuery(doc));
+    expect(await ensurePartialRefundCreditArtifacts("booking-1")).toBe("skip");
+    expect(mocks.upload).not.toHaveBeenCalled();
+  });
+
   it("returns generate when no invoice exists yet", async () => {
     mocks.bookingFindById.mockImplementation(() =>
       chainQuery(baseBooking(basePayment({ invoiceNumber: undefined, invoiceUrl: undefined, supplierInvoiceNumber: undefined, supplierInvoiceUrl: undefined })))

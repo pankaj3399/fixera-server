@@ -357,6 +357,9 @@ const finalizeRefund = async (
   } else if (endedMilestonePayout) {
     // Nothing paid was refundable (only completed or unpaid milestones):
     // the booking ends and the professional is paid for the paid milestones.
+    // Round 6 F: refunds of earlier milestones on an invoiced booking get
+    // their credit notes, like any partial refund.
+    if (Number(result.amount) > 0) waitUntil(ensureRefundInvoices(String(booking._id)));
     waitUntil(payOutEndedMilestoneBooking(String(booking._id)));
     try {
       if (isBookingStarted(booking)) await retainPastBookingCalendar(booking);

@@ -78,7 +78,7 @@ import { payOutPartialRefundRemainder, retryPendingRefundInvoices } from '../../
 import { reconcileMilestonePayments } from '../../utils/milestonePaymentReconcile';
 import { handleWebhook } from '../../handlers/Stripe/webhooks';
 import StripeEvent from '../../models/stripeEvent';
-import { ensureBookingInvoiceArtifacts } from '../../services/invoiceArtifacts';
+import { ensureBookingInvoiceArtifacts, ensurePartialRefundCreditArtifacts } from '../../services/invoiceArtifacts';
 import {
   customerRespondToCounterOffer,
   loadMaxRefundOffer,
@@ -778,6 +778,9 @@ describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mo
     expect(row).toMatchObject({ status: 'refunded' });
     // The Voorschot went back in full: nothing is paid out.
     expect(stripeMocks.transferCreate).not.toHaveBeenCalled();
+    // Round 6 F: only an earlier milestone was refunded; an issued invoice
+    // still gets its credit note (before, the credit step never ran).
+    await vi.waitFor(() => expect(ensurePartialRefundCreditArtifacts).toHaveBeenCalledWith(String(id)));
   });
 
   it('CR5: an ended milestone payout that failed is retried by the daily job after its backoff', async () => {
