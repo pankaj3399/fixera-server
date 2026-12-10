@@ -606,6 +606,18 @@ export const NOTIFICATION_REGISTRY: Record<string, EventDef> = {
     }),
     'booking',
   ),
+  'customer.booking_needs_new_date': def(
+    'customer.booking_needs_new_date',
+    'booking_updates',
+    'email_always',
+    'customer',
+    (ctx) => ({
+      title: 'Choose a new start date',
+      body: 'Your payment went through, but another booking took your start date while it was pending. Your professional will propose a new start date for you to accept.',
+      clickUrl: frontend(`/bookings/${ctx.bookingId || ''}`),
+    }),
+    'booking',
+  ),
   'customer.reschedule_requested': def(
     'customer.reschedule_requested',
     'booking_updates',
@@ -1194,6 +1206,18 @@ export const NOTIFICATION_REGISTRY: Record<string, EventDef> = {
           ctx.responseNote ? String(ctx.responseNote) : undefined,
           String(ctx.bookingId || ''),
         ),
+    }),
+    'booking',
+  ),
+  'professional.booking_needs_new_date': def(
+    'professional.booking_needs_new_date',
+    'booking_updates',
+    'email_always',
+    'professional',
+    (ctx) => ({
+      title: 'New start date needed',
+      body: 'A customer paid after their start date hold expired, and another booking took those dates. Propose a new start date to the customer with a reschedule request.',
+      clickUrl: frontend(`/bookings/${ctx.bookingId || ''}`),
     }),
     'booking',
   ),

@@ -1614,7 +1614,9 @@ export const requestBookingReschedule = async (req: Request, res: Response) => {
     }
 
     const completedRescheduleCount = (booking.rescheduleHistory || []).length;
-    if (completedRescheduleCount >= MAX_RESCHEDULES_PER_BOOKING) {
+    // Dates lost to an expired schedule hold were never the parties' choice:
+    // finding new ones does not count against the reschedule limit.
+    if (!(booking as any).needsNewStartDate && completedRescheduleCount >= MAX_RESCHEDULES_PER_BOOKING) {
       return res.status(409).json({
         success: false,
         error: {
@@ -1904,6 +1906,8 @@ export const respondToBookingReschedule = async (req: Request, res: Response) =>
         scheduledBufferEndDate: booking.scheduledBufferEndDate,
       };
       booking.status = 'booked';
+      // The agreed dates replace dates lost to an expired schedule hold.
+      (booking as any).needsNewStartDate = undefined;
       booking.statusHistory = booking.statusHistory || [];
       booking.statusHistory.push(
         createStatusHistoryEntry('booked', (req as any).user._id, 'Customer accepted the rescheduling request')

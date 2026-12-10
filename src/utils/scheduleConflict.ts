@@ -54,6 +54,8 @@ export const findTeamConflicts = async (
   const conflicts = await Booking.find({
     _id: { $ne: new Types.ObjectId(excludeBookingId) },
     status: { $in: ACTIVE_STATUSES },
+    // Dates lost to an expired schedule hold no longer block anyone.
+    needsNewStartDate: { $ne: true },
     scheduledStartDate: { $lt: windowEnd },
     $and: [
       {

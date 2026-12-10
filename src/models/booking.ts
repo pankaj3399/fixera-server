@@ -820,6 +820,12 @@ export interface IBooking extends Document {
   calendarReleasePending?: boolean;
   /** Unpaid schedule hold lease (quotation flow): it stops blocking after this. */
   scheduleHoldExpiresAt?: Date;
+  /**
+   * Paid after the schedule hold expired and another booking took the dates
+   * meanwhile: the dates no longer block anyone and the parties must agree a
+   * new start date through the reschedule flow.
+   */
+  needsNewStartDate?: boolean;
   /** A started partial-refund cancellation retains only its historical resource plan. */
   refundPreservesPastPlanning?: boolean;
   professionalCompletedAt?: Date;
@@ -1969,6 +1975,7 @@ const BookingSchema = new Schema({
   },
   calendarReleasePending: { type: Boolean, default: undefined },
   scheduleHoldExpiresAt: { type: Date, default: undefined },
+  needsNewStartDate: { type: Boolean, default: undefined },
   refundPreservesPastPlanning: { type: Boolean, default: undefined },
   notes: {
     type: String,

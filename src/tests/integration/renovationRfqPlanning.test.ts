@@ -21,6 +21,21 @@ vi.hoisted(() => {
 });
 const { notifyMock } = vi.hoisted(() => ({ notifyMock: vi.fn(async (..._args: any[]) => ({})) }));
 vi.mock('../../utils/notifications/notify', () => ({ notify: notifyMock, notifyAsync: vi.fn() }));
+const { intentRetrieve } = vi.hoisted(() => ({ intentRetrieve: vi.fn() }));
+vi.mock('../../services/stripe', () => ({
+  stripe: {
+    paymentIntents: { create: vi.fn(), retrieve: intentRetrieve, cancel: vi.fn(), update: vi.fn() },
+    charges: { retrieve: vi.fn() },
+    balanceTransactions: { retrieve: vi.fn() },
+    transfers: { create: vi.fn(), createReversal: vi.fn() },
+    refunds: { create: vi.fn(), list: vi.fn(async () => ({ data: [], has_more: false })) },
+    webhooks: { constructEvent: vi.fn() },
+  },
+  STRIPE_CONFIG: {
+    environment: 'test', defaultCurrency: 'EUR', supportedCurrencies: ['EUR', 'USD', 'GBP', 'CAD', 'AUD'],
+    commissionPercent: 0, webhookSecret: 'whsec_test', frontendUrl: 'http://localhost:3000',
+  },
+}));
 
 import Booking from '../../models/booking';
 import CalendarReservation from '../../models/calendarReservation';
@@ -34,6 +49,8 @@ import { loadSharedCalendarBusy } from '../../utils/support/calendarBusy';
 import { getEventDef } from '../../utils/notifications/registry';
 import { localizeNotificationText } from '../../i18n/notificationText';
 import { bookingForViewer } from '../../utils/invoiceVisibility';
+import { confirmPayment } from '../../handlers/Stripe/payment';
+import { settleSucceededPaymentIntent } from '../../handlers/Stripe/webhooks';
 
 const response = () => {
   const res: any = { statusCode: 200, body: undefined };
@@ -361,6 +378,88 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
       await Booking.updateOne({ _id: second._id }, { $set: { status: 'booked', scheduleHoldExpiresAt: new Date('2027-01-04T07:30:00Z') } });
       expect((await buildBookingBlockedRanges(executor)).length).toBeGreaterThan(0);
       expect((await pick(first._id, '2027-01-06')).statusCode).not.toBe(200);
+    } finally {
+      vi.setSystemTime(new Date('2027-01-04T07:00:00Z'));
+    }
+  });
+
+  it('re-checks the start date when the payment lands after the hold expired', async () => {
+    const pick = async (bookingId: unknown, date: string) => {
+      const res = response();
+      await setBookingSchedule({ user: { _id: customer }, params: { bookingId: String(bookingId) }, body: { scheduledStartDate: date } } as any, res);
+      expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
+    };
+    const withPendingPayment = async (bookingId: unknown, intentId: string) => {
+      await Booking.updateOne({ _id: bookingId }, { $set: { payment: {
+        status: 'pending', stripePaymentIntentId: intentId, amount: 10000, totalWithVat: 12100, currency: 'EUR', milestoneIndex: 0,
+      } } });
+    };
+    const succeeded = (intentId: string, bookingId: unknown) => ({
+      id: intentId, status: 'succeeded', amount: 1210000, currency: 'eur', latest_charge: `ch_${intentId}`,
+      metadata: { bookingId: String(bookingId), milestoneIndex: '0' },
+    });
+    const rowsOf = (bookingId: unknown) => CalendarReservation.find({ sourceType: 'booking', sourceId: bookingId }).lean();
+    notifyMock.mockClear();
+
+    // 1. Taken meanwhile (webhook path): keep the payment, never double-book.
+    const late = await acceptedQuoteBooking();
+    await pick(late._id, '2027-01-06');
+    await withPendingPayment(late._id, 'pi_late');
+    vi.setSystemTime(new Date('2027-01-04T08:01:00Z'));
+    try {
+      const other = await acceptedQuoteBooking();
+      await pick(other._id, '2027-01-06');
+      await settleSucceededPaymentIntent(succeeded('pi_late', late._id) as any);
+
+      const paid: any = await Booking.findById(late._id).lean();
+      expect(paid.status).toBe('booked');
+      expect(paid.payment.status).toBe('authorized');
+      expect(paid.needsNewStartDate).toBe(true);
+      expect(paid.scheduleHoldExpiresAt).toBeUndefined();
+      expect(await rowsOf(late._id)).toHaveLength(0);
+      expect((await rowsOf(other._id)).length).toBeGreaterThan(0);
+      // Only the other booking blocks the executor on those days.
+      const blocks = await buildBookingBlockedRanges(executor);
+      expect(blocks.length).toBeGreaterThan(0);
+      expect(blocks.every((block: any) => String(block.bookingId) === String(other._id))).toBe(true);
+      const sent = notifyMock.mock.calls.map(([args]: any[]) => `${args.eventKey}:${args.userId}`);
+      expect(sent).toEqual(expect.arrayContaining([
+        `customer.booking_needs_new_date:${String(customer)}`,
+        `professional.booking_needs_new_date:${String(pro)}`,
+      ]));
+      for (const key of ['customer.booking_needs_new_date', 'professional.booking_needs_new_date']) {
+        const built = getEventDef(key)!.build({ bookingId: String(late._id) });
+        expect(localizeNotificationText(built.body, 'nl')).not.toBe(built.body);
+        expect(localizeNotificationText(built.body, 'fr')).not.toBe(built.body);
+      }
+
+      // The professional proposes a new date, the customer accepts: the flag goes.
+      const request = response();
+      await requestBookingReschedule({ user: { _id: pro }, params: { bookingId: String(late._id) }, body: { scheduledStartDate: '2027-01-20', reason: 'Supplier delay' } } as any, request);
+      expect(request.statusCode, JSON.stringify(request.body)).toBe(200);
+      const answer = response();
+      await respondToBookingReschedule({ user: { _id: customer }, params: { bookingId: String(late._id) }, body: { action: 'accept' } } as any, answer);
+      expect(answer.statusCode, JSON.stringify(answer.body)).toBe(200);
+      const moved: any = await Booking.findById(late._id).lean();
+      expect(moved.needsNewStartDate).toBeUndefined();
+      expect((await rowsOf(late._id)).length).toBeGreaterThan(0);
+
+      // 2. Still free (confirm path): claim the dates again, for good.
+      const free = await acceptedQuoteBooking();
+      await pick(free._id, '2027-01-27');
+      await withPendingPayment(free._id, 'pi_free');
+      vi.setSystemTime(new Date('2027-01-04T09:02:00Z'));
+      intentRetrieve.mockResolvedValue(succeeded('pi_free', free._id));
+      const confirmed = response();
+      await confirmPayment({ user: { _id: customer }, body: { bookingId: String(free._id), paymentIntentId: 'pi_free' } } as any, confirmed);
+      expect(confirmed.statusCode, JSON.stringify(confirmed.body)).toBe(200);
+      const kept: any = await Booking.findById(free._id).lean();
+      expect(kept.status).toBe('booked');
+      expect(kept.needsNewStartDate).toBeUndefined();
+      expect(kept.scheduleHoldExpiresAt).toBeUndefined();
+      const keptRows = await rowsOf(free._id);
+      expect(keptRows.length).toBeGreaterThan(0);
+      expect(keptRows.every((row: any) => !row.expiresAt)).toBe(true);
     } finally {
       vi.setSystemTime(new Date('2027-01-04T07:00:00Z'));
     }

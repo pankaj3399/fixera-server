@@ -21,9 +21,11 @@ export const nextScheduleHoldExpiry = (now = new Date()): Date => new Date(now.g
 
 /**
  * Booking filter clause: a scheduled booking blocks the calendar unless it is
- * an unpaid hold whose lease has expired.
+ * an unpaid hold whose lease has expired, or a paid booking whose dates were
+ * lost that way and now waits for a new start date.
  */
 export const activeScheduleHoldClause = (now = new Date()) => ({
+  needsNewStartDate: { $ne: true },
   $or: [
     { status: { $nin: [...UNPAID_HOLD_STATUSES] } },
     { scheduleHoldExpiresAt: { $exists: false } },

@@ -340,10 +340,14 @@ const recordMilestoneCharge = async (bookingId: any, index: number, intent: Stri
       { $set: paymentSet },
     );
     if (['quote_accepted', 'payment_pending'].includes(String(booking.status))) {
-      await Booking.updateOne(
+      const flipped = await Booking.updateOne(
         { _id: booking._id, 'payment.stripePaymentIntentId': intent.id, status: { $in: ['quote_accepted', 'payment_pending'] } },
         { $set: { status: 'booked' } },
       );
+      if (flipped?.modifiedCount && booking.scheduleHoldExpiresAt) {
+        const { settlePaidScheduleHoldSafely } = await import('./scheduleHoldSettlement');
+        await settlePaidScheduleHoldSafely(booking._id);
+      }
     }
   }
 
