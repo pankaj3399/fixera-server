@@ -100,7 +100,9 @@ export const findTeamConflicts = async (
 
   // Shared sources must be probed against the same exact person/day windows.
   for (const proposed of occupancies) {
-    const shared = await findSharedCalendarConflicts([proposed.userId], proposed.startAt, proposed.endAt);
+    const shared = await findSharedCalendarConflicts([proposed.userId], proposed.startAt, proposed.endAt, {
+      excludeBookingId,
+    });
     for (const source of shared) {
       result.push({
         bookingId: source.id, teamMemberIds: [source.userId],

@@ -199,6 +199,24 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
     expect(new Date(data.preparationSchedule.endDate).toISOString()).toBe('2027-01-05T23:00:00.000Z');
   });
 
+  it("never lets a booking's own intake conflict with its own schedule", async () => {
+    // The intake team doubles as the execution team, and this booking's own
+    // intake takes all of Wednesday: the booking may still start Wednesday.
+    await Project.collection.updateOne({ _id: renovation }, { $set: { 'intakeMeeting.resources': [String(executor)] } });
+    const booking = await acceptedQuoteBooking();
+    await Booking.updateOne({ _id: booking._id }, { $set: { intakeSchedule: {
+      startDate: new Date('2027-01-06T07:00:00Z'), endDate: new Date('2027-01-06T15:00:00Z'), bufferEndDate: new Date('2027-01-06T16:00:00Z'), resources: [executor],
+    } } });
+    const res = response();
+    await setBookingSchedule({ user: { _id: customer }, params: { bookingId: String(booking._id) }, body: { scheduledStartDate: '2027-01-06' } } as any, res);
+    expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
+
+    // Another booking's intake on that day still blocks it.
+    const other = await acceptedQuoteBooking();
+    const blocked = await buildScheduleUpdatePayload({ booking: other, scheduledStartDate: '2027-01-06' });
+    expect(blocked.success).toBe(false);
+  });
+
   it('shows the quoted preparation to the planning team only after the quotation is accepted AND paid, and never as blocking', async () => {
     const booking = await acceptedQuoteBooking();
     const res = response();

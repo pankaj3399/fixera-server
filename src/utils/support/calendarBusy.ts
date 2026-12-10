@@ -27,6 +27,8 @@ export interface SharedCalendarBusyOptions {
   excludeSupportTicketId?: string;
   excludeMeetingId?: string;
   excludeMeetingRequestId?: string;
+  /** The booking being planned: its own renovation intake never conflicts with it. */
+  excludeBookingId?: string;
   /**
    * Optional window: callers that only need overlaps around a moment should
    * pass it so the loader does not scan every meeting ever scheduled.
@@ -233,6 +235,9 @@ export async function loadSharedCalendarBusy(
     "intakeSchedule.startDate": { $ne: null },
     status: { $nin: [...INTAKE_RELEASED_STATUSES] },
   };
+  if (options.excludeBookingId && Types.ObjectId.isValid(options.excludeBookingId)) {
+    intakeFilter._id = { $ne: new Types.ObjectId(options.excludeBookingId) };
+  }
   if (options.from || options.to) {
     const window: Record<string, Date> = {};
     if (options.from) window.$gte = new Date(options.from.getTime() - 31 * 24 * 60 * 60 * 1000);

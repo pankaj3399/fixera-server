@@ -307,7 +307,9 @@ export async function findBookingCalendarConflicts(params: {
   const endMs = params.endAt.getTime();
   if (!(endMs > startMs)) return [];
 
-  const shared = await findSharedCalendarConflicts(members, params.startAt, params.endAt);
+  const shared = await findSharedCalendarConflicts(members, params.startAt, params.endAt, {
+    excludeBookingId: params.bookingId ? String(params.bookingId) : undefined,
+  });
   const conflicts: BookingCalendarConflict[] = shared.map((source) => ({
     source: source.source,
     id: source.id,

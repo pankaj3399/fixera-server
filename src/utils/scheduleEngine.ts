@@ -701,7 +701,7 @@ const buildBlockedData = async (
   // multi-resource mode each member's own intervals are added per member, so an
   // unrelated employee is never marked busy.
   if (teamMemberIds.length === 1) {
-    const sharedBusy = await loadSharedCalendarBusy([teamMemberIds[0]]);
+    const sharedBusy = await loadSharedCalendarBusy([teamMemberIds[0]], { excludeBookingId });
     for (const interval of sharedBusy.byUser.get(teamMemberIds[0]) || []) {
       blockedRanges.push({
         start: new Date(interval.start),
@@ -1030,7 +1030,7 @@ export const buildPerMemberBlockedData = async (
   // Step 4b: Add each member's own support/Meeting/legacy-request intervals.
   // Batched once; intervals are attached only to the members they belong to.
   if (teamMemberIds.length > 0) {
-    const sharedBusy = await loadSharedCalendarBusy(teamMemberIds);
+    const sharedBusy = await loadSharedCalendarBusy(teamMemberIds, { excludeBookingId });
     for (const memberId of teamMemberIds) {
       const intervals = sharedBusy.byUser.get(memberId) || [];
       if (intervals.length === 0) continue;
