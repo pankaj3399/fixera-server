@@ -363,7 +363,25 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
     await submitProject({ params: { id: String(draft) }, user: { id: String(pro), _id: pro } } as any, res);
     expect(res.statusCode).toBe(400);
     const messages = (res.body?.qualityChecks || []).map((check: any) => check.message);
-    expect(messages).toContain('Renovation packages must be priced on request (RFQ)');
-    expect(messages).toContain('At least one intake meeting resource is required for renovation');
+    // The message says exactly what to change.
+    expect(messages).toContain('Renovation is quote-only: in step 2, set the pricing of every package to RFQ (Request for Quote), then submit again.');
+    expect(messages).toContain('Renovation needs an intake team: in step 1, under Intake Meeting, select at least one team member, then submit again.');
+  });
+
+  it('leaves a published renovation project that predates the rule bookable and searchable', async () => {
+    // Published before the rule: fixed pricing and no intake team.
+    await Project.collection.replaceOne({ _id: renovation }, renovationProject({
+      title: 'Legacy fixed price kitchen renovation project',
+      intakeMeeting: { enabled: false, resources: [] },
+      subprojects: [{ name: 'Kitchen', description: 'Full kitchen', pricing: { type: 'fixed', amount: 9000 }, executionDuration: { value: 2, unit: 'days' } }],
+    }));
+    const { search } = await import('../../handlers/Search');
+    const found: any = response();
+    await search({ query: { type: 'projects', q: 'Legacy fixed price kitchen', limit: '20' } } as any, found);
+    expect((found.body?.results || []).map((project: any) => project.title)).toContain('Legacy fixed price kitchen renovation project');
+    const proposals = await buildProjectScheduleProposals(String(renovation), 0);
+    expect(proposals?.earliestProposal).toBeTruthy();
+    const validation = await validateProjectScheduleSelection({ projectId: String(renovation), subprojectIndex: 0, startDate: '2027-01-06' });
+    expect(validation.valid, (validation as any).reason).toBe(true);
   });
 });

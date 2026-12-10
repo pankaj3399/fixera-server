@@ -2102,12 +2102,14 @@ export const submitProject = async (req: Request, res: Response) => {
     }
 
     // Renovation is RFQ-only, with an intake team planned after each RFQ.
+    // Checked on (re)submit only: a published project that predates the rule
+    // keeps its bookings and search listing until the professional edits it.
     if (isRenovationProject(project)) {
       if (project.subprojects.some((subproject: any) => subproject?.pricing?.type !== "rfq")) {
         qualityChecks.push({
           category: "pricing",
           status: "failed" as const,
-          message: "Renovation packages must be priced on request (RFQ)",
+          message: "Renovation is quote-only: in step 2, set the pricing of every package to RFQ (Request for Quote), then submit again.",
           checkedAt: new Date(),
         });
       }
@@ -2115,7 +2117,7 @@ export const submitProject = async (req: Request, res: Response) => {
         qualityChecks.push({
           category: "resources",
           status: "failed" as const,
-          message: "At least one intake meeting resource is required for renovation",
+          message: "Renovation needs an intake team: in step 1, under Intake Meeting, select at least one team member, then submit again.",
           checkedAt: new Date(),
         });
       }
