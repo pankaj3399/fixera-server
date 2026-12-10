@@ -26,7 +26,7 @@ import Booking from '../../models/booking';
 import CalendarReservation from '../../models/calendarReservation';
 import Project from '../../models/project';
 import { createBooking } from '../../handlers/Booking';
-import { buildScheduleUpdatePayload, requestBookingReschedule, respondToBookingReschedule, setBookingSchedule } from '../../handlers/Booking/payment-integration';
+import { buildScheduleUpdatePayload, ensurePaymentIntent, requestBookingReschedule, respondToBookingReschedule, setBookingSchedule } from '../../handlers/Booking/payment-integration';
 import { submitProject } from '../../handlers/Project';
 import { buildBookingBlockedRanges } from '../../utils/bookingBlocks';
 import { buildProjectScheduleProposals, validateProjectScheduleSelection } from '../../utils/scheduleEngine';
@@ -322,6 +322,48 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
     expect(legacyMoved.preparationSchedule.resources.map(String)).toEqual([String(planner)]);
     expect(new Date(legacyMoved.preparationSchedule.endDate).getTime()).toBeLessThanOrEqual(new Date(legacyMoved.scheduledStartDate).getTime());
     expect((await buildBookingBlockedRanges(planner, { includePreparation: true })).filter((range) => range.reason === 'preparation')).toHaveLength(2);
+  });
+
+  it('holds the execution slot before payment as a lease, never as a permanent block', async () => {
+    const pick = async (bookingId: unknown, date: string) => {
+      const res = response();
+      await setBookingSchedule({ user: { _id: customer }, params: { bookingId: String(bookingId) }, body: { scheduledStartDate: date } } as any, res);
+      return res;
+    };
+    const first = await acceptedQuoteBooking();
+    expect((await pick(first._id, '2027-01-06')).statusCode).toBe(200);
+    const held: any = await Booking.findById(first._id).lean();
+    expect(new Date(held.scheduleHoldExpiresAt).toISOString()).toBe('2027-01-04T08:00:00.000Z');
+    const rows = await CalendarReservation.find({ sourceType: 'booking', sourceId: first._id }).lean();
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((row: any) => new Date(row.expiresAt).toISOString() === '2027-01-04T08:00:00.000Z')).toBe(true);
+
+    // While the customer pays, nobody else gets the slot.
+    const second = await acceptedQuoteBooking();
+    expect((await pick(second._id, '2027-01-06')).statusCode).not.toBe(200);
+    expect((await buildBookingBlockedRanges(executor)).length).toBeGreaterThan(0);
+
+    vi.setSystemTime(new Date('2027-01-04T08:01:00Z'));
+    try {
+      // Unpaid after the lease: the slot is free again for everyone.
+      expect(await buildBookingBlockedRanges(executor)).toEqual([]);
+      const taken = await pick(second._id, '2027-01-06');
+      expect(taken.statusCode, JSON.stringify(taken.body)).toBe(200);
+      expect(await CalendarReservation.countDocuments({ sourceType: 'booking', sourceId: first._id })).toBe(0);
+
+      // The first customer comes back to pay: the slot is gone, pick another date.
+      const payment = response();
+      await ensurePaymentIntent({ user: { _id: customer }, params: { bookingId: String(first._id) }, body: {} } as any, payment);
+      expect(payment.statusCode).toBe(409);
+      expect(payment.body.error.code).toBe('SCHEDULE_HOLD_EXPIRED');
+
+      // A paid booking blocks for good, whatever its old lease said.
+      await Booking.updateOne({ _id: second._id }, { $set: { status: 'booked', scheduleHoldExpiresAt: new Date('2027-01-04T07:30:00Z') } });
+      expect((await buildBookingBlockedRanges(executor)).length).toBeGreaterThan(0);
+      expect((await pick(first._id, '2027-01-06')).statusCode).not.toBe(200);
+    } finally {
+      vi.setSystemTime(new Date('2027-01-04T07:00:00Z'));
+    }
   });
 
   it('lets preparations overlap and keeps the planning team bookable during a preparation', async () => {

@@ -486,6 +486,7 @@ export const nl: Record<MessageKey, string> = {
   "booking.proposed_start_date_required": "Een voorgestelde startdatum is verplicht",
   "booking.provide_valid_execution_end_date": "Geef een geldige einddatum voor de uitvoering op",
   "booking.quotation_request_created_successfully": "Offerteaanvraag succesvol aangemaakt",
+  "booking.schedule_hold_expired_choose_new_date": "Je startdatum werd intussen door iemand anders geboekt. Kies een nieuwe startdatum en betaal daarna.",
   "booking.quote_accepted_complete_booking_wizard_proceed": "Offerte geaccepteerd. Rond de boekingswizard af om verder te gaan naar de betaling.",
   "booking.quote_accepted_successfully": "Offerte succesvol geaccepteerd",
   "booking.quote_can_only_submitted_rfq_bookings": "Een offerte kan alleen worden ingediend voor boekingen op basis van een offerteaanvraag",

@@ -55,6 +55,7 @@ import { contentLocaleOf, loadContentTranslations } from "../../utils/contentTra
 import { collectProjectTexts, collectVatQuestionTexts } from "../../utils/contentTranslation/texts";
 import { requestProjectContentTranslation } from "../../utils/contentTranslation/sources";
 import { isRenovationProject } from "../../utils/renovationPlanning";
+import { activeScheduleHoldClause } from "../../utils/scheduleHold";
 // import { seedServiceCategories } from '../../scripts/seedProject';
 
 /**
@@ -1216,6 +1217,8 @@ export const getProjectTeamAvailability = async (req: Request, res: Response) =>
       ],
     };
 
+    // An unpaid schedule hold stops blocking once its lease expires.
+    bookingFilter.$and.push(activeScheduleHoldClause());
     if (excludeBookingId && mongoose.isValidObjectId(excludeBookingId)) {
       bookingFilter._id = { $ne: new mongoose.Types.ObjectId(excludeBookingId) };
     }

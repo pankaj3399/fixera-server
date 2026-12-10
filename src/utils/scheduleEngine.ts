@@ -9,6 +9,7 @@ import { DateTime } from "luxon";
 import { bookingCalendarOccupancies } from "./support/bookingCalendar";
 import { loadSharedCalendarBusy } from "./support/calendarBusy";
 import { getRenovationIntakePlan } from "./renovationPlanning";
+import { activeScheduleHoldClause } from "./scheduleHold";
 
 type DurationUnit = "hours" | "days";
 
@@ -656,6 +657,8 @@ const buildBlockedData = async (
     ],
   };
 
+  // An unpaid schedule hold stops blocking once its lease expires.
+  bookingFilter.$and.push(activeScheduleHoldClause());
   if (excludeBookingId && mongoose.isValidObjectId(excludeBookingId)) {
     bookingFilter._id = { $ne: new mongoose.Types.ObjectId(excludeBookingId) };
   }
@@ -999,6 +1002,8 @@ export const buildPerMemberBlockedData = async (
     ],
   };
 
+  // An unpaid schedule hold stops blocking once its lease expires.
+  bookingFilter.$and.push(activeScheduleHoldClause());
   if (excludeBookingId && mongoose.isValidObjectId(excludeBookingId)) {
     bookingFilter._id = { $ne: new mongoose.Types.ObjectId(excludeBookingId) };
   }
@@ -1224,6 +1229,8 @@ export const buildPerResourceBlockedDays = async (
     ],
   };
 
+  // An unpaid schedule hold stops blocking once its lease expires.
+  bookingFilter.$and.push(activeScheduleHoldClause());
   if (excludeBookingId && mongoose.isValidObjectId(excludeBookingId)) {
     bookingFilter._id = { $ne: new mongoose.Types.ObjectId(excludeBookingId) };
   }

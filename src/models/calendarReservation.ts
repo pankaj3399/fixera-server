@@ -18,6 +18,11 @@ export interface ICalendarReservation extends Document {
   userId: Types.ObjectId;
   startAt: Date;
   endAt: Date;
+  /**
+   * Unpaid schedule hold lease: past this instant the row no longer blocks
+   * while its booking is still unpaid (utils/scheduleHold.ts).
+   */
+  expiresAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -35,6 +40,7 @@ const calendarReservationSchema = new Schema<ICalendarReservation>(
     userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     startAt: { type: Date, required: true },
     endAt: { type: Date, required: true },
+    expiresAt: { type: Date },
   },
   { timestamps: true },
 );

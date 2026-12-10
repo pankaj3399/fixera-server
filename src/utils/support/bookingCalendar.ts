@@ -5,7 +5,8 @@ import { intakeBlockedInterval } from "../renovationPlanning";
 import {
   buildCalendarReservationKeysForInterval,
   calendarSlotUnavailableError,
-  pruneReleasedIntakeReservations,
+  pruneStaleReservations,
+  findStaleReservationIds,
   releaseCalendarReservations,
   reserveCalendarKeys,
   type CalendarReservationKey,
@@ -51,6 +52,8 @@ export interface BookingCalendarSchedule {
   /** Hour-mode bookings carry their start time; day-mode bookings do not. */
   scheduledStartTime?: string | null;
   scheduleTimeZone?: string | null;
+  /** Unpaid schedule hold lease end: the reservation rows expire with it. */
+  scheduleHoldExpiresAt?: Date | null;
 }
 
 export interface BookingCalendarOccupancy {
@@ -222,7 +225,7 @@ export async function reserveBookingCalendar(
   const keys = buildBookingCalendarKeys(booking);
   if (keys.length === 0) return;
   const bookingId = new Types.ObjectId(String(booking._id));
-  await pruneReleasedIntakeReservations(keys.map((entry) => entry.key), session);
+  await pruneStaleReservations(keys.map((entry) => entry.key), session);
   const takenQuery = CalendarReservation.find({ key: { $in: keys.map((entry) => entry.key) } })
     .select("key sourceType sourceId userId startAt endAt")
     .lean();
@@ -235,8 +238,9 @@ export async function reserveBookingCalendar(
     startAt: Date;
     endAt: Date;
   }>).filter((row) => !(row.sourceType === "booking" && String(row.sourceId) === String(bookingId)));
+  const expiresAt = booking.scheduleHoldExpiresAt ? new Date(booking.scheduleHoldExpiresAt) : undefined;
   if (taken.length === 0) {
-    await reserveCalendarKeys({ sourceType: "booking", sourceId: booking._id, keys }, session);
+    await reserveCalendarKeys({ sourceType: "booking", sourceId: booking._id, keys, expiresAt }, session);
     return;
   }
 
@@ -262,6 +266,7 @@ export async function reserveBookingCalendar(
       sourceType: "booking",
       sourceId: booking._id,
       keys: keys.filter((entry) => !takenKeys.has(entry.key)),
+      expiresAt,
     },
     session,
   );
@@ -315,7 +320,7 @@ export async function reserveIntakeCalendar(
 ): Promise<void> {
   const keys = buildIntakeCalendarKeys(intake);
   if (keys.length === 0) return;
-  await pruneReleasedIntakeReservations(keys.map((entry) => entry.key), session);
+  await pruneStaleReservations(keys.map((entry) => entry.key), session);
   try {
     await reserveCalendarKeys({ sourceType: "intake", sourceId: bookingId, keys }, session);
   } catch (error) {
@@ -394,9 +399,12 @@ export async function findBookingCalendarConflicts(params: {
       },
     ];
   }
-  const reservations = await CalendarReservation.find(reservationFilter)
-    .select("sourceType sourceId userId startAt endAt")
+  const reservationRows = await CalendarReservation.find(reservationFilter)
+    .select("sourceType sourceId userId startAt endAt expiresAt")
     .lean();
+  // An unpaid schedule hold past its lease no longer blocks.
+  const staleIds = await findStaleReservationIds(reservationRows as any[]);
+  const reservations = (reservationRows as any[]).filter((row) => !staleIds.has(String(row._id)));
   for (const reservation of reservations as Array<{
     sourceType: string;
     sourceId: unknown;
@@ -490,7 +498,9 @@ export async function findBookingCalendarConflictsForSchedule(params: {
           sourceId: new Types.ObjectId(String(params.bookingId)),
         }];
       }
-      const rows = await CalendarReservation.find(reservationFilter).select("startAt endAt").lean();
+      const allRows = await CalendarReservation.find(reservationFilter).select("sourceType sourceId startAt endAt expiresAt").lean();
+      const staleRows = await findStaleReservationIds(allRows as any[]);
+      const rows = (allRows as any[]).filter((row) => !staleRows.has(String(row._id)));
       const busy = [
         ...userConflicts.map((conflict) => ({ start: conflict.start.getTime(), end: conflict.end.getTime() })),
         ...(rows as Array<{ startAt: Date; endAt: Date }>).map((row) => ({

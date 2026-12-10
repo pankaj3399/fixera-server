@@ -2,6 +2,7 @@ import Booking from "../models/booking";
 import { Types } from "mongoose";
 import { toISOString } from "./dateUtils";
 import { INTAKE_RELEASED_STATUSES, PAID_BOOKING_STATUSES, intakeBlockedInterval } from "./renovationPlanning";
+import { activeScheduleHoldClause } from "./scheduleHold";
 
 type BookingBlockedRange = {
   startDate: string;
@@ -120,6 +121,8 @@ export const buildBookingBlockedRanges = async (
     ],
     $and: [
       { $or: statusClauses },
+      // An unpaid schedule hold stops blocking once its lease expires.
+      activeScheduleHoldClause(now),
       {
         $or: [
           { scheduledBufferEndDate: { $exists: true, $ne: null } },

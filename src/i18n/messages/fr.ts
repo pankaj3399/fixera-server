@@ -486,6 +486,7 @@ export const fr: Record<MessageKey, string> = {
   "booking.proposed_start_date_required": "Une date de début proposée est obligatoire",
   "booking.provide_valid_execution_end_date": "Indiquez une date de fin d'exécution valide",
   "booking.quotation_request_created_successfully": "Demande de devis créée avec succès",
+  "booking.schedule_hold_expired_choose_new_date": "Votre date de début a été réservée entre-temps. Choisissez une nouvelle date de début, puis payez.",
   "booking.quote_accepted_complete_booking_wizard_proceed": "Devis accepté. Veuillez compléter l'assistant de réservation pour passer au paiement.",
   "booking.quote_accepted_successfully": "Devis accepté avec succès",
   "booking.quote_can_only_submitted_rfq_bookings": "Un devis ne peut être soumis que pour des réservations issues d'une demande de devis",

@@ -818,6 +818,8 @@ export interface IBooking extends Document {
   notes?: string; // Internal notes
   /** Terminal-state calendar release did not complete; retried on the next save. */
   calendarReleasePending?: boolean;
+  /** Unpaid schedule hold lease (quotation flow): it stops blocking after this. */
+  scheduleHoldExpiresAt?: Date;
   /** A started partial-refund cancellation retains only its historical resource plan. */
   refundPreservesPastPlanning?: boolean;
   professionalCompletedAt?: Date;
@@ -1966,6 +1968,7 @@ const BookingSchema = new Schema({
     type: String
   },
   calendarReleasePending: { type: Boolean, default: undefined },
+  scheduleHoldExpiresAt: { type: Date, default: undefined },
   refundPreservesPastPlanning: { type: Boolean, default: undefined },
   notes: {
     type: String,

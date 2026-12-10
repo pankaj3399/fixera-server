@@ -78,41 +78,77 @@ function isDuplicateKey(error: unknown): boolean {
 }
 
 /**
- * Renovation intakes hold their slots under sourceType "intake" until the RFQ
- * is cancelled or refunded. The save hook and the RFQ reject handler release
- * them; a writer ending an RFQ with another plain update would leave them
- * behind. Booking and intake writers call this before claiming keys (a
- * duplicate key aborts the surrounding transaction, so it cannot run after a
- * collision): rows of intakes that no longer hold the calendar are removed,
- * and a live intake keeps its rows so the writer collides as usual. Returns
- * the number of rows removed.
+ * Rows that no longer hold the calendar, among the given keys:
+ * - an RFQ intake (sourceType "intake") whose RFQ was cancelled or refunded.
+ *   The save hook and the RFQ reject handler release those; another writer
+ *   ending an RFQ with a plain update would leave them behind;
+ * - an unpaid schedule hold (utils/scheduleHold.ts) past its lease while the
+ *   booking is still unpaid. Paying never needs to touch the rows: a paid
+ *   booking's rows keep blocking whatever their expiry says.
+ * The booking is read to decide, so a live intake or a paid booking keeps
+ * its rows and the writer collides as usual.
  */
-export async function pruneReleasedIntakeReservations(
+export async function findStaleReservationIds(
+  rows: Array<{ _id: unknown; sourceType: string; sourceId: unknown; expiresAt?: Date | null }>,
+  session?: ClientSession,
+  now = new Date(),
+): Promise<Set<string>> {
+  const candidates = rows.filter((row) =>
+    row.sourceType === "intake"
+    || (row.sourceType === "booking" && row.expiresAt && new Date(row.expiresAt).getTime() <= now.getTime()));
+  const stale = new Set<string>();
+  if (candidates.length === 0) return stale;
+  // Lazy: the booking model imports this module for its release hook.
+  const { default: Booking } = await import("../../models/booking");
+  const { INTAKE_RELEASED_STATUSES } = await import("../renovationPlanning");
+  const { isUnpaidHoldStatus } = await import("../scheduleHold");
+  const bookingIds = Array.from(new Set(candidates.map((row) => String(row.sourceId))))
+    .filter((id) => Types.ObjectId.isValid(id));
+  const bookingsQuery = Booking.find({ _id: { $in: bookingIds.map((id) => new Types.ObjectId(id)) } })
+    .select("_id status intakeSchedule.startDate")
+    .lean();
+  if (session) bookingsQuery.session(session);
+  const bookings = new Map(
+    ((await bookingsQuery) as Array<{ _id: unknown; status?: string; intakeSchedule?: { startDate?: Date } }>)
+      .map((booking) => [String(booking._id), booking]),
+  );
+  for (const row of candidates) {
+    const booking = bookings.get(String(row.sourceId));
+    const released = row.sourceType === "intake"
+      ? !booking || (INTAKE_RELEASED_STATUSES as readonly string[]).includes(String(booking.status)) || !booking.intakeSchedule?.startDate
+      : !booking || isUnpaidHoldStatus(booking.status);
+    if (released) stale.add(String(row._id));
+  }
+  return stale;
+}
+
+/**
+ * Remove stale rows (see findStaleReservationIds) among the keys a writer is
+ * about to claim. It must run before the insert: a duplicate key aborts the
+ * surrounding transaction. Returns the number of rows removed.
+ */
+export async function pruneStaleReservations(
   keys: string[],
   session?: ClientSession,
 ): Promise<number> {
   if (keys.length === 0) return 0;
-  const rowsQuery = CalendarReservation.find({ key: { $in: keys }, sourceType: "intake" })
-    .select("_id sourceId")
+  const now = new Date();
+  const rowsQuery = CalendarReservation.find({
+    key: { $in: keys },
+    $or: [{ sourceType: "intake" }, { sourceType: "booking", expiresAt: { $lte: now } }],
+  })
+    .select("_id sourceType sourceId expiresAt")
     .lean();
   if (session) rowsQuery.session(session);
-  const rows = (await rowsQuery) as Array<{ _id: Types.ObjectId; sourceId: Types.ObjectId }>;
-  if (rows.length === 0) return 0;
-  // Lazy: the booking model imports this module for its release hook.
-  const { default: Booking } = await import("../../models/booking");
-  const { INTAKE_RELEASED_STATUSES } = await import("../renovationPlanning");
-  const bookingIds = Array.from(new Set(rows.map((row) => String(row.sourceId))));
-  const liveQuery = Booking.find({
-    _id: { $in: bookingIds.map((id) => new Types.ObjectId(id)) },
-    status: { $nin: [...INTAKE_RELEASED_STATUSES] },
-    "intakeSchedule.startDate": { $ne: null },
-  }).select("_id").lean();
-  if (session) liveQuery.session(session);
-  const live = new Set(((await liveQuery) as Array<{ _id: unknown }>).map((row) => String(row._id)));
-  const stale = rows.filter((row) => !live.has(String(row.sourceId))).map((row) => row._id);
-  if (stale.length === 0) return 0;
-  await CalendarReservation.deleteMany({ _id: { $in: stale } }, session ? { session } : undefined);
-  return stale.length;
+  const rows = (await rowsQuery) as Array<{ _id: Types.ObjectId; sourceType: string; sourceId: Types.ObjectId; expiresAt?: Date }>;
+  if (!rows || rows.length === 0) return 0;
+  const stale = await findStaleReservationIds(rows, session, now);
+  if (stale.size === 0) return 0;
+  await CalendarReservation.deleteMany(
+    { _id: { $in: Array.from(stale).map((id) => new Types.ObjectId(id)) } },
+    session ? { session } : undefined,
+  );
+  return stale.size;
 }
 
 export async function reserveCalendarKeys(
@@ -120,10 +156,13 @@ export async function reserveCalendarKeys(
     sourceType: CalendarReservationSource;
     sourceId: Types.ObjectId | string;
     keys: CalendarReservationKey[];
+    /** Unpaid schedule hold lease end (bookings only). */
+    expiresAt?: Date;
   },
   session?: ClientSession,
 ): Promise<void> {
   if (input.keys.length === 0) return;
+  await pruneStaleReservations(input.keys.map((entry) => entry.key), session);
   const docs = input.keys.map((entry) => ({
     key: entry.key,
     sourceType: input.sourceType,
@@ -132,6 +171,7 @@ export async function reserveCalendarKeys(
     userId: new Types.ObjectId(String(entry.userId)),
     startAt: entry.startAt,
     endAt: entry.endAt,
+    ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
   }));
   try {
     await CalendarReservation.insertMany(docs, { session, ordered: true });

@@ -486,6 +486,7 @@ export const en = {
   "booking.proposed_start_date_required": "A proposed start date is required",
   "booking.provide_valid_execution_end_date": "Provide a valid execution end date",
   "booking.quotation_request_created_successfully": "Quotation request created successfully",
+  "booking.schedule_hold_expired_choose_new_date": "Your start date was taken while you were away. Choose a new start date, then pay.",
   "booking.quote_accepted_complete_booking_wizard_proceed": "Quote accepted. Please complete the booking wizard to proceed to payment.",
   "booking.quote_accepted_successfully": "Quote accepted successfully",
   "booking.quote_can_only_submitted_rfq_bookings": "Quote can only be submitted for RFQ bookings",

@@ -55,6 +55,8 @@ import {
   replaceBookingCalendar,
   releaseBookingCalendar,
 } from '../../utils/support/bookingCalendar';
+import { withCalendarTransactionIfConnected } from '../../utils/support/calendarReservations';
+import { isUnpaidHoldStatus, nextScheduleHoldExpiry } from '../../utils/scheduleHold';
 import User from '../../models/user';
 import WarrantyClaim from '../../models/warrantyClaim';
 import { bookingForRequest, bookingForViewer } from '../../utils/invoiceVisibility';
@@ -1115,6 +1117,38 @@ export const paymentPageBooking = async (rawBookingId: unknown, userId: string, 
   );
 };
 
+/**
+ * Renew an unpaid schedule hold (utils/scheduleHold.ts): re-claim the slot's
+ * reservation keys with a new lease end. Throws SLOT_UNAVAILABLE when the
+ * slot was taken after the previous lease ran out. updatedAt is left alone:
+ * the payment code guards its own writes on it.
+ */
+const renewScheduleHold = async (booking: any) => {
+  const scheduleHoldExpiresAt = nextScheduleHoldExpiry();
+  const candidate = {
+    _id: booking._id,
+    professional: booking.professional?._id || booking.professional,
+    assignedTeamMembers: booking.assignedTeamMembers || [],
+    resourcePlan: booking.resourcePlan || [],
+    scheduledStartDate: booking.scheduledStartDate,
+    scheduledExecutionEndDate: booking.scheduledExecutionEndDate,
+    scheduledBufferStartDate: booking.scheduledBufferStartDate,
+    scheduledBufferEndDate: booking.scheduledBufferEndDate,
+    scheduledStartTime: booking.scheduledStartTime,
+    scheduleTimeZone: booking.scheduleTimeZone,
+    scheduleHoldExpiresAt,
+  };
+  await withCalendarTransactionIfConnected(async (session) => {
+    await replaceBookingCalendar(candidate as any, session);
+    await Booking.updateOne(
+      { _id: booking._id, status: { $in: ['quote_accepted', 'payment_pending'] } },
+      { $set: { scheduleHoldExpiresAt } },
+      { timestamps: false, ...(session ? { session } : {}) },
+    );
+    return true;
+  });
+};
+
 export const ensurePaymentIntent = async (req: Request, res: Response) => {
   try {
     const { bookingId } = req.params;
@@ -1229,6 +1263,22 @@ export const ensurePaymentIntent = async (req: Request, res: Response) => {
         success: false,
         error: { code: 'PAYMENT_PROCESSING', message: 'Your previous payment is still being processed. Try again in a moment.' },
       });
+    }
+    // A customer on the payment page keeps the slot: renew the schedule hold
+    // lease. When it ran out and someone else took the slot, a new start date
+    // is needed before paying.
+    if (!checkout && isUnpaidHoldStatus(booking.status) && booking.scheduleHoldExpiresAt && booking.scheduledStartDate) {
+      try {
+        await renewScheduleHold(booking);
+      } catch (holdError: any) {
+        if (holdError?.code === 'SLOT_UNAVAILABLE') {
+          return res.status(409).json({
+            success: false,
+            error: { code: 'SCHEDULE_HOLD_EXPIRED', message: 'Your start date was taken while you were away. Choose a new start date, then pay.' },
+          });
+        }
+        throw holdError;
+      }
     }
     if (
       booking.payment?.stripeClientSecret &&
@@ -1411,6 +1461,7 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
       scheduledExecutionEndDate: scheduleUpdate.data.scheduledExecutionEndDate,
       scheduledBufferStartDate: scheduleUpdate.data.scheduledBufferStartDate,
       scheduledBufferEndDate: scheduleUpdate.data.scheduledBufferEndDate,
+      scheduleHoldExpiresAt: nextScheduleHoldExpiry(),
     };
     const proposedConflicts = await findBookingCalendarConflictsForSchedule({
       bookingId: booking._id,
@@ -1454,6 +1505,10 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
     booking.payment = undefined;
     booking.status = 'quote_accepted';
     booking.checkoutRevision = (booking.checkoutRevision || 0) + 1;
+    // The picked slot is held while the customer pays, as a lease: it stops
+    // blocking if the booking is still unpaid when the lease ends
+    // (utils/scheduleHold.ts). The payment page renews it.
+    booking.scheduleHoldExpiresAt = candidate.scheduleHoldExpiresAt;
     booking.$where = expectedWrite;
 
     const updatedBooking = await withAnonymizationWriteFence([userId], async (session) => {
