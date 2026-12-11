@@ -21,6 +21,12 @@ Create a dedicated production API key in Brevo. Store it only in the server
 deployment as `BREVO_API_KEY`. Do not expose it through a `NEXT_PUBLIC_*`
 variable or add it to the frontend deployment.
 
+Brevo blocks API calls from unknown IP addresses when IP blocking is on. The
+server runs on Vercel, whose outgoing address changes between requests, so open
+Security > Authorised IPs in Brevo and deactivate IP blocking for this key.
+Otherwise every Brevo call returns 401 and campaign sends fail with a message
+that names the blocked address.
+
 Fixera uses the key for:
 
 - contact folders, lists, attributes, and asynchronous contact imports;
@@ -70,6 +76,10 @@ MARKETING_REENGAGEMENT_INACTIVE_DAYS=60
 MARKETING_ABANDONED_CHECKOUT_DISCOUNT_CODE=
 MARKETING_CAMPAIGN_DRY_RUN=true
 ```
+
+`FROM_EMAIL` must be a sender that is verified and active in Brevo. Before a
+live send, Fixera checks it against the account's senders and stops with a
+message naming the address if it is missing or unverified.
 
 `BREVO_MARKETING_FOLDER_ID` is optional. Leave it unset to let Fixera create
 and reuse the `Fixtract Campaigns` folder.

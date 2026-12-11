@@ -100,10 +100,14 @@ describe("leavesBillableRemainder", () => {
 });
 
 describe("effectiveVatRateForCredit", () => {
-  it("finds the rate that reproduces the split to the cent", async () => {
+  it("keeps the statutory rate when it reproduces the VAT within a cent", async () => {
     const { effectiveVatRateForCredit } = await import("../../utils/invoiceAccounting");
-    // €21.00 has no exact 21% split (17.36 + 3.64): effective rate reconciles it.
-    const rate = effectiveVatRateForCredit(17.36, 3.64, 21);
+    // €21.00 has no exact 21% split (17.36 + 3.64): the credit still carries
+    // 21%, the rate Odoo has a tax for (a 20.97% credit had no tax and no VAT).
+    expect(effectiveVatRateForCredit(17.36, 3.64, 21)).toBe(21);
+    expect(effectiveVatRateForCredit(17.36, 3.64, 20.999)).toBe(21);
+    // Without a statutory rate the effective rate reconciles the split.
+    const rate = effectiveVatRateForCredit(17.36, 3.64, 0);
     expect(Math.round((17.36 * rate) / 100 * 100) / 100).toBe(3.64);
     expect(effectiveVatRateForCredit(100, 21, 21)).toBe(21);
     expect(effectiveVatRateForCredit(100, 0, 0)).toBe(0);
@@ -188,6 +192,13 @@ describe("FT3 #5 partial refund on a started booking without a resource plan", (
     const finished: any = noPlanBooking({ assignedTeamMembers: [A], scheduledExecutionEndDate: new Date("2026-10-28T00:00:00Z") });
     expect(retainPastScheduledWindow(finished, new Date("2026-11-05T10:00:00Z"))).toBe(2);
     expect(isoDays(finished)).toEqual([[A, ["2026-10-26", "2026-10-27"]]]);
+  });
+
+  it("never retains dates a paid booking lost to an expired schedule hold", async () => {
+    const { retainPastScheduledWindow } = await import("../../utils/refundFinalization");
+    const lost: any = noPlanBooking({ needsNewStartDate: true });
+    expect(retainPastScheduledWindow(lost, new Date("2026-10-29T12:00:00Z"))).toBe(0);
+    expect(lost.resourcePlan).toBeUndefined();
   });
 
   it("uses the booking time zone for the local calendar days", async () => {

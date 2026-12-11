@@ -309,15 +309,20 @@ export function settledCompletionAddition(payment: any, ledger: OverviewRefundLe
  * returned booking-price row: a failed/canceled or still pending refund alone
  * is not a recorded refund.
  */
-export function recordedBookingRefund(payment: any, ledger: OverviewRefundLedger): number | null {
-  if (payment && typeof payment === "object"
-    && typeof payment.refundAmount === "number" && Number.isFinite(payment.refundAmount)) {
-    return payment.refundAmount;
-  }
-  if (!ledger.loaded) return null;
-  const returned = ledger.refunds.filter((refund) => refund.kind === "booking" && isReturned(refund));
-  if (returned.length === 0) return null;
-  return roundMoney(returned.reduce((sum, refund) => sum + refund.amount, 0));
+export function recordedBookingRefund(payment: any, ledger: OverviewRefundLedger, milestoneBooking = false): number | null {
+  const returned = ledger.loaded
+    ? ledger.refunds.filter((refund) => refund.kind === "booking" && isReturned(refund))
+    : [];
+  const ledgerTotal = returned.length > 0 ? roundMoney(returned.reduce((sum, refund) => sum + refund.amount, 0)) : null;
+  const aggregate = payment && typeof payment === "object"
+    && typeof payment.refundAmount === "number" && Number.isFinite(payment.refundAmount)
+    ? payment.refundAmount
+    : null;
+  // A milestone booking's payment.refundAmount covers the latest checkout
+  // only; the ledger holds the refunds of every milestone charge.
+  if (milestoneBooking && ledgerTotal != null) return Math.max(ledgerTotal, aggregate ?? 0);
+  if (aggregate != null) return aggregate;
+  return ledgerTotal;
 }
 
 /**
@@ -326,56 +331,103 @@ export function recordedBookingRefund(payment: any, ledger: OverviewRefundLedger
  * booking's stored refund ledger facts. Unknown stays null; same-currency
  * recorded sources only.
  */
+/**
+ * Payout facts of a milestone booking, summed over its milestones (round 6
+ * G): `booking.payment` only describes the latest checkout. See
+ * loadMilestonePayoutSummaries.
+ */
+export type MilestonePayoutSummary = {
+  /** Sum of every paid milestone's professional payout (excl. VAT), before refunds. */
+  payout: number;
+  /**
+   * The same sum after refunds (round 6 G follow-up): each milestone's payout
+   * minus the net of what was refunded on its charge. Optional for callers
+   * built before it existed; `payout` is used then.
+   */
+  currentPayout?: number;
+  /** Latest actual transfer date of any milestone; null before the first transfer. */
+  payoutDate: string | null;
+};
+
+/**
+ * The professional's part of a customer refund (round 5 rule, as on the
+ * self-bill and the payout transfer): the refund net of the customer VAT,
+ * never more than the payout. The whole refund comes out of the
+ * professional's share; Fixtract keeps its commission. BK-150: refund 250.00
+ * under reverse charge on a 375.00 payout is 250.00 (payout left 125.00), not
+ * the charge share 228.28.
+ */
+export function professionalRefundShare(payment: any, bookingRefund: number | null, payout: number | null): number | null {
+  if (bookingRefund == null) return null;
+  const total = Number(payment?.totalWithVat);
+  const vat = Number(payment?.vatAmount);
+  const net = Number.isFinite(Number(payment?.netAmount)) && payment?.netAmount != null
+    ? Number(payment.netAmount)
+    : Number.isFinite(total) && Number.isFinite(vat) && payment?.vatAmount != null ? total - vat : NaN;
+  const refundNet = Number.isFinite(net) && Number.isFinite(total) && total > 0 && net > 0 && net <= total
+    ? bookingRefund * (net / total)
+    // No recorded net/VAT split: the refund's share of the charge.
+    : payout != null && Number.isFinite(total) && total > 0 ? payout * Math.min(1, bookingRefund / total)
+    : payout == null ? bookingRefund : null;
+  if (refundNet == null) return null;
+  return roundMoney(Math.max(0, payout != null ? Math.min(payout, refundNet) : refundNet));
+}
+
 export function buildSharedBookingsRow(
   booking: any,
   viewerRole: "customer" | "professional" | "admin",
   ledger: OverviewRefundLedger = OVERVIEW_LEDGER_NOT_LOADED,
   /** Sum of every settled milestone charge (see loadSettledMilestoneTotals). */
   settledMilestoneTotal: number | null = null,
+  /** Summed payout of a milestone booking (see loadMilestonePayoutSummaries). */
+  milestonePayout: MilestonePayoutSummary | null = null,
 ): SharedBookingsRow {
   const titles = resolveSnapshotTitles(booking);
   const payment = booking?.payment && typeof booking.payment === "object" ? booking.payment : null;
   const currency = typeof payment?.currency === "string" && payment.currency ? payment.currency : "EUR";
+  const milestoneBooking = Array.isArray(booking?.milestonePayments) && booking.milestonePayments.length > 0;
   // VAT-inclusive recorded total only. `payment.amount` is the pre-VAT net
   // (createPaymentIntent stores netAmount there), so it is never presented as
   // the paid price; a payment without totalWithVat renders as not recorded.
   // Milestone bookings: booking.payment is only the latest checkout, so the
   // paid price is the sum of all settled milestone charges (FT2-13).
-  const paidSource = settledMilestoneTotal != null && Array.isArray(booking?.milestonePayments)
-    && booking.milestonePayments.length > 0
+  const paidSource = settledMilestoneTotal != null && milestoneBooking
     ? settledMilestoneTotal
     : hasRecordedPaidAmount(booking, payment)
     ? payment?.totalWithVat ?? null
     : null;
   const completedAddition = settledCompletionAddition(payment, ledger);
   const isProSide = viewerRole !== "customer";
-  const bookingRefund = recordedBookingRefund(payment, ledger);
-  // Payout and refund on the same (professional, excl. VAT) basis, FT2-13:
-  // a customer refund reduces the payout by the same share it takes of the
-  // charge (as on the supplier invoice: 1,400 − 578.51 = 821.49), so
-  // "payout − refund" never mixes the professional net with the customer's
-  // VAT-inclusive refund (was "€3,500 − €4,235").
-  const recordedPayout = typeof payment?.professionalPayout === "number" && Number.isFinite(payment.professionalPayout)
+  // Cash returned to the customer, VAT included (every booking refund of the
+  // booking, also on a milestone booking: they are all recorded on the
+  // booking-level ledger row and in payment.refundAmount).
+  const bookingRefund = recordedBookingRefund(payment, ledger, milestoneBooking);
+  // Payout: the professional's recorded share (excl. VAT). Milestone
+  // bookings sum every paid milestone (round 6 G); a single checkout reads
+  // booking.payment.
+  const recordedPayout = milestoneBooking && milestonePayout
+    ? milestonePayout.payout
+    : typeof payment?.professionalPayout === "number" && Number.isFinite(payment.professionalPayout)
     ? payment.professionalPayout
     : null;
-  const chargedTotal = Number(payment?.totalWithVat);
-  const refundShare = bookingRefund != null && Number.isFinite(chargedTotal) && chargedTotal > 0
-    ? Math.min(1, Math.max(0, bookingRefund / chargedTotal))
+  // The refund's professional part (refund net of VAT, capped at the payout).
+  const professionalRefund = professionalRefundShare(payment, bookingRefund, recordedPayout);
+  // Round 6 G follow-up: the CURRENT payout, i.e. after refunds: what the
+  // professional is (or will be) paid. A milestone booking sums each
+  // milestone net of its own refund; a single checkout is its payout minus
+  // the refund's professional part.
+  const currentPayout = milestoneBooking && milestonePayout
+    ? milestonePayout.currentPayout ?? milestonePayout.payout
+    : recordedPayout != null
+    ? roundMoney(Math.max(0, recordedPayout - (professionalRefund ?? 0)))
     : null;
-  const payoutAfterRefund = recordedPayout != null && refundShare != null
-    ? roundMoney(recordedPayout * (1 - refundShare))
-    : recordedPayout;
-  // The table renders "payout − refund": the recorded payout, then the
-  // professional share of the refund on the same basis.
-  const payoutAmount = isProSide ? asMoney(recordedPayout, currency) : { amount: null, currency: null, source: "not_recorded" as const };
-  // Without a recorded payout there is nothing to mix with: the recorded
-  // refund is shown as before.
-  const professionalRefund = recordedPayout != null && payoutAfterRefund != null && refundShare != null
-    ? roundMoney(recordedPayout - payoutAfterRefund)
-    : recordedPayout == null ? bookingRefund : null;
-  const refundAmount = isProSide && professionalRefund != null
-    ? asMoney(professionalRefund, currency)
-    : { amount: null, currency: null, source: "not_recorded" as const };
+  const payoutAmount = isProSide ? asMoney(currentPayout, currency) : { amount: null, currency: null, source: "not_recorded" as const };
+  const refundAmount = isProSide
+    ? (professionalRefund != null ? asMoney(professionalRefund, currency) : { amount: null, currency: null, source: "not_recorded" as const })
+    : asMoney(bookingRefund, currency);
+  const payoutDate = !isProSide ? null
+    : milestoneBooking && milestonePayout ? milestonePayout.payoutDate
+    : asDate(payment?.transferredAt ?? null);
   return {
     id: asId(booking?._id) || "",
     bookingNumber: typeof booking?.bookingNumber === "string" ? booking.bookingNumber : null,
@@ -400,7 +452,7 @@ export function buildSharedBookingsRow(
       : typeof payment?.supplierInvoiceUrl === "string" && viewerRole === "professional" ? payment.supplierInvoiceUrl : null,
     // Actual transfer date only. A missing transfer record means unknown,
     // never a capturedAt/createdAt fallback presented as paid-out fact.
-    payoutDate: isProSide ? asDate(payment?.transferredAt ?? null) : null,
+    payoutDate,
     payoutAmount,
     refundAmount,
   };
@@ -412,21 +464,32 @@ export function buildSharedBookingsRow(
  * ids or payout facts. The dashboard bookings table treats each present
  * field as authoritative, including `source: "not_recorded"` (unknown).
  */
-export type BookingListOverview = Pick<SharedBookingsRow, "paidPrice" | "completionAddition">
-  & Partial<Pick<SharedBookingsRow, "payoutAmount" | "refundAmount">>;
+export type BookingListOverview = Pick<SharedBookingsRow, "paidPrice" | "completionAddition" | "refundAmount">
+  & Partial<Pick<SharedBookingsRow, "payoutAmount" | "payoutDate">>;
 
+/**
+ * `refundAmount` per viewer (round 6 C):
+ * - customer: the cash returned, VAT included (what the customer got back);
+ * - professional: the refund's part of the payout, excl. VAT (refund net of
+ *   the customer VAT, capped at the payout). Since the round 6 G follow-up
+ *   `payoutAmount` is already the payout after refunds (what the
+ *   professional is paid, as on the self-bill); `refundAmount` is shown
+ *   next to it and must not be subtracted again.
+ */
 export function buildBookingListOverview(
   booking: any,
   viewerRole: "customer" | "professional",
   ledger: OverviewRefundLedger,
   settledMilestoneTotal: number | null = null,
+  milestonePayout: MilestonePayoutSummary | null = null,
 ): BookingListOverview {
-  const row = buildSharedBookingsRow(booking, viewerRole, ledger, settledMilestoneTotal);
+  const row = buildSharedBookingsRow(booking, viewerRole, ledger, settledMilestoneTotal, milestonePayout);
   return {
     paidPrice: row.paidPrice,
     completionAddition: row.completionAddition,
+    refundAmount: row.refundAmount,
     // Pro-only columns; customers never receive payout facts.
-    ...(viewerRole === "professional" ? { payoutAmount: row.payoutAmount, refundAmount: row.refundAmount } : {}),
+    ...(viewerRole === "professional" ? { payoutAmount: row.payoutAmount, payoutDate: row.payoutDate } : {}),
   };
 }
 

@@ -1,6 +1,8 @@
 import Booking from "../models/booking";
 import { Types } from "mongoose";
 import { toISOString } from "./dateUtils";
+import { INTAKE_RELEASED_STATUSES, PAID_BOOKING_STATUSES, intakeBlockedInterval } from "./renovationPlanning";
+import { activeScheduleHoldClause } from "./scheduleHold";
 
 type BookingBlockedRange = {
   startDate: string;
@@ -34,6 +36,11 @@ export type BuildBookingBlockedRangesOptions = {
    * ended, so they never occupy time after completion.
    */
   includeCompleted?: boolean;
+  /**
+   * Include renovation preparation windows (display consumers only). They are
+   * never blocking, so availability and conflict checks must leave this off.
+   */
+  includePreparation?: boolean;
   /** Clock override for tests. */
   now?: Date;
 };
@@ -114,6 +121,8 @@ export const buildBookingBlockedRanges = async (
     ],
     $and: [
       { $or: statusClauses },
+      // An unpaid schedule hold stops blocking once its lease expires.
+      activeScheduleHoldClause(now),
       {
         $or: [
           { scheduledBufferEndDate: { $exists: true, $ne: null } },
@@ -279,5 +288,66 @@ export const buildBookingBlockedRanges = async (
     }
   });
 
+  ranges.push(...await buildRenovationRanges(userIdObjectId, userIdString, options));
+
+  return ranges;
+};
+
+/**
+ * Renovation RFQ ranges for one person: the intake (and its buffer) for the
+ * intake team, blocking from the RFQ on; with includePreparation, the quoted
+ * preparation for the planning team once the booking is paid (display only).
+ */
+const buildRenovationRanges = async (
+  userIdObjectId: Types.ObjectId,
+  userIdString: string,
+  options: BuildBookingBlockedRangesOptions,
+): Promise<BookingBlockedRange[]> => {
+  const clauses: any[] = [{
+    "intakeSchedule.resources": { $in: [userIdObjectId, userIdString] },
+    "intakeSchedule.startDate": { $ne: null },
+    status: { $nin: [...INTAKE_RELEASED_STATUSES] },
+  }];
+  if (options.includePreparation) {
+    clauses.push({
+      "preparationSchedule.resources": { $in: [userIdObjectId, userIdString] },
+      "preparationSchedule.startDate": { $ne: null },
+      status: { $in: [...PAID_BOOKING_STATUSES] },
+    });
+  }
+  const bookings = await Booking.find({ $or: clauses })
+    .select("status bookingNumber customer location rfqData.serviceType intakeSchedule preparationSchedule")
+    .populate("customer", "name");
+  const isMember = (resources: unknown) =>
+    Array.isArray(resources) && resources.some((id) => String(id) === userIdString);
+  const ranges: BookingBlockedRange[] = [];
+  for (const booking of bookings as any[]) {
+    const base = {
+      bookingId: String(booking._id),
+      bookingNumber: booking.bookingNumber,
+      status: booking.status ? String(booking.status) : undefined,
+      title: booking.rfqData?.serviceType ? String(booking.rfqData.serviceType) : null,
+      customerName: booking.customer?.name,
+      location: booking.location,
+    };
+    const intake = booking.intakeSchedule;
+    const intakeInterval = intakeBlockedInterval(intake);
+    if (intakeInterval && isMember(intake?.resources)
+      && !(INTAKE_RELEASED_STATUSES as readonly string[]).includes(String(booking.status))) {
+      const intakeEnd = new Date(intake.endDate);
+      ranges.push({ ...base, startDate: intakeInterval.start.toISOString(), endDate: intakeEnd.toISOString(), reason: "intake" });
+      if (intakeInterval.end > intakeEnd) {
+        ranges.push({ ...base, startDate: intakeEnd.toISOString(), endDate: intakeInterval.end.toISOString(), reason: "intake-buffer" });
+      }
+    }
+    const preparation = booking.preparationSchedule;
+    if (options.includePreparation && preparation?.startDate && preparation?.endDate
+      && isMember(preparation.resources)
+      && (PAID_BOOKING_STATUSES as readonly string[]).includes(String(booking.status))) {
+      const startDate = toISOString(preparation.startDate);
+      const endDate = toISOString(preparation.endDate);
+      if (startDate && endDate) ranges.push({ ...base, startDate, endDate, reason: "preparation" });
+    }
+  }
   return ranges;
 };

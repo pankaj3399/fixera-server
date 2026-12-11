@@ -198,10 +198,13 @@ describeDb('bookings list overview money from the stored Payment ledger (disposa
         const row = byId.get(id);
         // Exactly the computed money fields, nothing else. Professionals also
         // get their payout/refund columns (FT2-13); customers never do.
-        const { payoutAmount, refundAmount, ...customerMoney } = row.overview;
+        const { payoutAmount, payoutDate, refundAmount, ...customerMoney } = row.overview;
         expect(customerMoney).toEqual(overview);
-        if (viewer._id === CUSTOMER) expect(row.overview).toEqual(overview);
-        else expect(payoutAmount && refundAmount).toBeTruthy();
+        // Both sides get a refund column (round 6 C): the customer the cash
+        // returned, the professional the refund's part of the payout.
+        expect(refundAmount).toBeTruthy();
+        if (viewer._id === CUSTOMER) expect(payoutAmount).toBeUndefined();
+        else expect(payoutAmount).toBeTruthy();
         // No ledger rows, provider ids or notes reach the payload.
         expect(row.payment?.refunds).toBeUndefined();
         expect(JSON.stringify(row)).not.toContain('re_');
@@ -213,7 +216,7 @@ describeDb('bookings list overview money from the stored Payment ledger (disposa
       // One batched ledger query for the whole page, scoped to its bookings.
       expect(paymentFind).toHaveBeenCalledTimes(1);
       const filter: any = paymentFind.mock.calls[0][0];
-      expect(filter.milestoneIndex).toBeNull();
+      expect(filter.milestoneIndex).toBeUndefined();
       expect(filter.booking.$in.map(String).sort()).toEqual([...expected().keys()].sort());
     }
     // Customer payloads never carry the pro payout summary.
@@ -225,7 +228,7 @@ describeDb('bookings list overview money from the stored Payment ledger (disposa
     const paymentFind = vi.spyOn(Payment, 'find');
     const body = await list({ _id: OTHER_CUSTOMER });
     expect(body.bookings.map((booking) => String(booking._id))).toEqual([String(ids.foreign)]);
-    expect(body.bookings[0].overview).toEqual({ paidPrice: money(1210), completionAddition: money(0) });
+    expect(body.bookings[0].overview).toEqual({ paidPrice: money(1210), completionAddition: money(0), refundAmount: NOT_RECORDED });
     const filter: any = paymentFind.mock.calls[0][0];
     expect(filter.booking.$in.map(String)).toEqual([String(ids.foreign)]);
   });
@@ -235,7 +238,7 @@ describeDb('bookings list overview money from the stored Payment ledger (disposa
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const body = await list({ _id: CUSTOMER });
     const charged = body.bookings.find((booking) => String(booking._id) === String(ids.charged));
-    expect(charged.overview).toEqual({ paidPrice: money(1210), completionAddition: NOT_RECORDED });
+    expect(charged.overview).toEqual({ paidPrice: money(1210), completionAddition: NOT_RECORDED, refundAmount: NOT_RECORDED });
     const credit = body.bookings.find((booking) => String(booking._id) === String(ids.credit));
     expect(credit.overview.completionAddition).toEqual(NOT_RECORDED);
   });

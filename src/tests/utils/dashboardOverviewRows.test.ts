@@ -395,8 +395,8 @@ describe('recorded money on the shared bookings row', () => {
     // Not loaded: only the aggregate can answer.
     expect(buildSharedBookingsRow({ _id: 'b1', status: 'completed', payment: { currency: 'EUR' } }, 'professional').refundAmount)
       .toEqual(NOT_RECORDED);
-    // Customers never get the pro-side refund column.
-    expect(buildSharedBookingsRow({ _id: 'b1', status: 'completed', payment: { refundAmount: 25, currency: 'EUR' } }, 'customer', EMPTY).refundAmount.amount).toBeNull();
+    // Customers get the cash they got back (round 6 C), not the pro-side share.
+    expect(buildSharedBookingsRow({ _id: 'b1', status: 'completed', payment: { refundAmount: 25, currency: 'EUR' } }, 'customer', EMPTY).refundAmount.amount).toBe(25);
   });
 
   it('builds the list overview DTO with only computed money fields', () => {
@@ -409,11 +409,12 @@ describe('recorded money on the shared bookings row', () => {
       paidPrice: { amount: 1210, currency: 'EUR', source: 'recorded' },
       completionAddition: { amount: 0, currency: 'EUR', source: 'recorded' },
       payoutAmount: { amount: 900, currency: 'EUR', source: 'recorded' },
+      payoutDate: null,
       refundAmount: { amount: null, currency: null, source: 'not_recorded' },
     });
-    // Customers get no payout columns at all.
+    // Customers get no payout columns at all; their refund is the cash returned.
     expect(Object.keys(buildBookingListOverview({ _id: 'b1', status: 'completed', payment: { totalWithVat: 1210, currency: 'EUR', status: 'completed' } }, 'customer', EMPTY)))
-      .toEqual(['paidPrice', 'completionAddition']);
+      .toEqual(['paidPrice', 'completionAddition', 'refundAmount']);
     // Ledger facts keep only amount/kind/status.
     expect(ledger([{ amount: 5, kind: 'extra_cost', status: 'weird', refundId: 're_y', notes: 'n', refundedBy: 'u' }]))
       .toEqual({ loaded: true, refunds: [{ amount: 5, kind: 'extra_cost', status: 'unknown' }] });
@@ -438,13 +439,60 @@ describe('FT2-13 — quote bookings and refunded payouts in the bookings overvie
     // BK-26: 3,500 net / 4,235 incl. VAT, refunded in full.
     const full = buildSharedBookingsRow({ _id: 'b26', status: 'refunded',
       payment: { totalWithVat: 4235, currency: 'EUR', status: 'refunded', professionalPayout: 3500, refundAmount: 4235 } }, 'professional', EMPTY);
-    expect(full.payoutAmount.amount).toBe(3500);
+    // Round 6 G follow-up: payoutAmount is the payout after refunds (was 3500).
+    expect(full.payoutAmount.amount).toBe(0);
     expect(full.refundAmount.amount).toBe(3500);
     // BK-27: 1,400 net / 1,694 incl. VAT, 700 refunded → payout 821.49 as on SUP-2026-000003.
     const partial = buildSharedBookingsRow({ _id: 'b27', status: 'cancelled',
       payment: { totalWithVat: 1694, currency: 'EUR', status: 'partially_refunded', professionalPayout: 1400, refundAmount: 700 } }, 'professional', EMPTY);
-    expect(partial.payoutAmount.amount).toBe(1400);
+    // Round 6 G follow-up: the current payout itself (was 1400, with the
+    // table subtracting the refund).
+    expect(partial.payoutAmount.amount).toBe(821.49);
     expect(partial.refundAmount.amount).toBe(578.51);
-    expect(Math.round((partial.payoutAmount.amount! - partial.refundAmount.amount!) * 100) / 100).toBe(821.49);
+  });
+});
+
+describe('round 6 C/G: refund and payout in the bookings overview', () => {
+  const EMPTY = overviewLedgerFromPaymentRows([]);
+  it('takes the whole refund (net of VAT) off the professional payout, as the self-bill does', () => {
+    // BK-150: reverse charge, 410.68 charged, payout 375, refund 250 → 125 left.
+    const bk150 = { _id: 'b150', status: 'cancelled', payment: { totalWithVat: 410.68, netAmount: 410.68, vatAmount: 0,
+      currency: 'EUR', status: 'partially_refunded', professionalPayout: 375, refundAmount: 250 } };
+    const pro = buildSharedBookingsRow(bk150, 'professional', EMPTY);
+    expect(pro.refundAmount.amount).toBe(250);
+    // Round 6 G follow-up: the current payout, after the refund (was 375).
+    expect(pro.payoutAmount.amount).toBe(125);
+    // At 21%: 250 incl. VAT is 206.61 off the payout.
+    const vat = { ...bk150, payment: { ...bk150.payment, netAmount: 410.68, vatAmount: 86.24, totalWithVat: 496.92 } };
+    expect(buildSharedBookingsRow(vat, 'professional', EMPTY).refundAmount.amount).toBe(206.61);
+    // Never more than the payout.
+    const full = { ...bk150, payment: { ...bk150.payment, refundAmount: 410.68 } };
+    expect(buildSharedBookingsRow(full, 'professional', EMPTY).refundAmount.amount).toBe(375);
+    // The customer sees the cash returned.
+    expect(buildBookingListOverview(vat, 'customer', EMPTY).refundAmount).toEqual({ amount: 250, currency: 'EUR', source: 'recorded' });
+  });
+
+  it('sums the payout over every paid milestone with the latest payout date', () => {
+    const booking = { _id: 'm1', status: 'completed', milestonePayments: [{ status: 'paid' }, { status: 'paid' }],
+      payment: { totalWithVat: 121, netAmount: 100, vatAmount: 21, currency: 'EUR', status: 'completed', milestoneIndex: 1,
+        professionalPayout: 90, transferredAt: new Date('2026-11-01T00:00:00Z') } };
+    const summary = { payout: 270, payoutDate: '2026-12-01T00:00:00.000Z' };
+    const overview = buildBookingListOverview(booking, 'professional', EMPTY, 363, summary);
+    expect(overview.payoutAmount).toEqual({ amount: 270, currency: 'EUR', source: 'recorded' });
+    expect(overview.payoutDate).toBe('2026-12-01T00:00:00.000Z');
+    // Without the summary the latest checkout stays the fallback.
+    expect(buildBookingListOverview(booking, 'professional', EMPTY, 363).payoutAmount!.amount).toBe(90);
+    // Customers never get payout facts.
+    expect(buildBookingListOverview(booking, 'customer', EMPTY, 363, summary).payoutAmount).toBeUndefined();
+  });
+
+  it('round 6 G follow-up: a milestone booking shows the current payout, after each milestone\'s refund', () => {
+    const booking = { _id: 'm2', status: 'cancelled', milestonePayments: [{ status: 'paid' }, { status: 'paid' }],
+      payment: { totalWithVat: 363, netAmount: 300, vatAmount: 63, currency: 'EUR', status: 'partially_refunded', milestoneIndex: 1,
+        professionalPayout: 300, refundAmount: 363 } };
+    const overview = buildBookingListOverview(booking, 'professional', EMPTY, 605,
+      { payout: 500, currentPayout: 169.42, payoutDate: null });
+    // Before: 500, the payout before refunds.
+    expect(overview.payoutAmount).toEqual({ amount: 169.42, currency: 'EUR', source: 'recorded' });
   });
 });

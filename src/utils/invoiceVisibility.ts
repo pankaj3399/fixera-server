@@ -328,6 +328,15 @@ export const bookingForViewer = (booking: any, viewerRole: InvoiceViewerRole) =>
   // any participant payload. They must be removed here as well as in details,
   // because older clients still read the raw booking object.
   if ("notes" in visible) visible.notes = undefined;
+  // Renovation RFQ: the customer sees when the intake is, not which team
+  // members hold it, and never the planning team's preparation.
+  if (viewerRole === "customer") {
+    if (visible.intakeSchedule && typeof visible.intakeSchedule === "object") {
+      const { resources: _intakeTeam, ...intake } = visible.intakeSchedule;
+      visible.intakeSchedule = intake;
+    }
+    if ("preparationSchedule" in visible) delete visible.preparationSchedule;
+  }
   if (visible.dispute && typeof visible.dispute === "object") {
     delete visible.dispute.resolution;
     delete visible.dispute.resolutionAttachments;

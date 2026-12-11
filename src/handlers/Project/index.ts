@@ -54,6 +54,8 @@ import {
 import { contentLocaleOf, loadContentTranslations } from "../../utils/contentTranslation/localize";
 import { collectProjectTexts, collectVatQuestionTexts } from "../../utils/contentTranslation/texts";
 import { requestProjectContentTranslation } from "../../utils/contentTranslation/sources";
+import { isRenovationProject } from "../../utils/renovationPlanning";
+import { activeScheduleHoldClause } from "../../utils/scheduleHold";
 // import { seedServiceCategories } from '../../scripts/seedProject';
 
 /**
@@ -1215,6 +1217,8 @@ export const getProjectTeamAvailability = async (req: Request, res: Response) =>
       ],
     };
 
+    // An unpaid schedule hold stops blocking once its lease expires.
+    bookingFilter.$and.push(activeScheduleHoldClause());
     if (excludeBookingId && mongoose.isValidObjectId(excludeBookingId)) {
       bookingFilter._id = { $ne: new mongoose.Types.ObjectId(excludeBookingId) };
     }
@@ -2098,6 +2102,28 @@ export const submitProject = async (req: Request, res: Response) => {
         message: "At least one team resource is required for scheduling",
         checkedAt: new Date(),
       });
+    }
+
+    // Renovation is RFQ-only, with an intake team planned after each RFQ.
+    // Checked on (re)submit only: a published project that predates the rule
+    // keeps its bookings and search listing until the professional edits it.
+    if (isRenovationProject(project)) {
+      if (project.subprojects.some((subproject: any) => subproject?.pricing?.type !== "rfq")) {
+        qualityChecks.push({
+          category: "pricing",
+          status: "failed" as const,
+          message: "Renovation is quote-only: in step 2, set the pricing of every package to RFQ (Request for Quote), then submit again.",
+          checkedAt: new Date(),
+        });
+      }
+      if (!project.intakeMeeting?.resources?.length) {
+        qualityChecks.push({
+          category: "resources",
+          status: "failed" as const,
+          message: "Renovation needs an intake team: in step 1, under Intake Meeting, select at least one team member, then submit again.",
+          checkedAt: new Date(),
+        });
+      }
     }
 
     const failedChecks = qualityChecks.filter(

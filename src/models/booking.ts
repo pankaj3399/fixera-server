@@ -102,6 +102,18 @@ export interface IBookingMilestone extends IQuotationMilestone {
   /** Set when Stripe reversed (or failed) payoutTransferId; the payout is due again. */
   payoutReversedAt?: Date;
   payoutReversedTransferIds?: string[];
+  /**
+   * Round 6 F: cash refunded on this milestone's own charge by a refund
+   * request (its professional share incl. VAT), the net part of it, and the
+   * request operations already applied (a retry never refunds twice).
+   */
+  refundedAmount?: number;
+  refundedNetAmount?: number;
+  /** Round 6 A: the platform-funded part of this milestone's payout (minor units). */
+  payoutTopUpTransferId?: string;
+  payoutTopUpAmount?: number;
+  payoutTopUpCurrency?: string;
+  refundOperationKeys?: string[];
   stripeClientSecret?: string;
   startedAt?: Date;
   completedAt?: Date;
@@ -296,6 +308,8 @@ export interface IBookingScheduleSnapshot {
   resourcePlan?: { resourceId: Types.ObjectId; days: Date[] }[];
   /** Zone the proposed start was built in (reschedule proposals only). */
   scheduleTimeZone?: string;
+  /** Renovation RFQ preparation computed for a reschedule proposal. */
+  preparationSchedule?: { startDate: Date; endDate: Date; resources: Types.ObjectId[] };
 }
 
 export interface IBooking extends Document {
@@ -459,6 +473,16 @@ export interface IBooking extends Document {
     transferPendingSource?: string;
     transferPendingGross?: number;
     transferPendingVat?: number;
+    /**
+     * Round 6 A: the part of the payout its charge could not fund, sent from
+     * the platform balance as its own transfer (minor units).
+     */
+    balanceTopUpTransferId?: string;
+    balanceTopUpAmount?: number;
+    balanceTopUpCurrency?: string;
+    balanceTopUpAttempt?: number;
+    /** Part of the top-up reversed by later refunds (minor units). */
+    balanceTopUpReversedAmount?: number;
     /** Background payout retry: next due time and failed attempts (backoff). */
     payoutRetryAt?: Date;
     payoutRetryCount?: number;
@@ -632,6 +656,27 @@ export interface IBooking extends Document {
   scheduledEndTime?: string;
   /** IANA zone recorded with the schedule; absent/null for legacy wall-clock data. */
   scheduleTimeZone?: string;
+  /**
+   * Renovation RFQ intake: planned when the RFQ is submitted for the project's
+   * intake team; blocks [startDate, bufferEndDate) on their calendars.
+   */
+  intakeSchedule?: {
+    startDate: Date;
+    endDate: Date;
+    bufferEndDate?: Date;
+    resources: Types.ObjectId[];
+    timeZone?: string;
+    scheduledAt?: Date;
+  };
+  /**
+   * Renovation (Fixtract-managed planning): the accepted quotation's
+   * preparation time for the planning team. Shown once paid; never blocks.
+   */
+  preparationSchedule?: {
+    startDate: Date;
+    endDate: Date;
+    resources: Types.ObjectId[];
+  };
   actualStartDate?: Date;
   actualEndDate?: Date;
   rescheduleRequest?: {
@@ -795,6 +840,14 @@ export interface IBooking extends Document {
   notes?: string; // Internal notes
   /** Terminal-state calendar release did not complete; retried on the next save. */
   calendarReleasePending?: boolean;
+  /** Unpaid schedule hold lease (quotation flow): it stops blocking after this. */
+  scheduleHoldExpiresAt?: Date;
+  /**
+   * Paid after the schedule hold expired and another booking took the dates
+   * meanwhile: the dates no longer block anyone and the parties must agree a
+   * new start date through the reschedule flow.
+   */
+  needsNewStartDate?: boolean;
   /** A started partial-refund cancellation retains only its historical resource plan. */
   refundPreservesPastPlanning?: boolean;
   professionalCompletedAt?: Date;
@@ -894,6 +947,13 @@ const QuoteServiceLocationSchema = new Schema(
   },
   { _id: false },
 );
+
+/** Renovation RFQ: the planning team's quoted preparation (shown, never blocking). */
+const PreparationScheduleSchema = new Schema({
+  startDate: { type: Date, required: true },
+  endDate: { type: Date, required: true },
+  resources: [{ type: Schema.Types.ObjectId, ref: 'User' }],
+}, { _id: false });
 
 const BookingSchema = new Schema({
   // Core references
@@ -1184,6 +1244,12 @@ const BookingSchema = new Schema({
     payoutPendingSettled: { type: Number, min: 0 },
     payoutReversedAt: { type: Date },
     payoutReversedTransferIds: { type: [String], default: undefined },
+    refundedAmount: { type: Number, min: 0 },
+    refundedNetAmount: { type: Number, min: 0 },
+    payoutTopUpTransferId: { type: String },
+    payoutTopUpAmount: { type: Number, min: 0 },
+    payoutTopUpCurrency: { type: String },
+    refundOperationKeys: { type: [String], default: undefined },
     stripeClientSecret: { type: String },
     startedAt: { type: Date },
     completedAt: { type: Date },
@@ -1365,6 +1431,11 @@ const BookingSchema = new Schema({
     transferPendingSource: { type: String },
     transferPendingGross: { type: Number, min: 0 },
     transferPendingVat: { type: Number, min: 0 },
+    balanceTopUpTransferId: { type: String },
+    balanceTopUpAmount: { type: Number, min: 0 },
+    balanceTopUpCurrency: { type: String },
+    balanceTopUpAttempt: { type: Number, min: 0 },
+    balanceTopUpReversedAmount: { type: Number, min: 0 },
     payoutRetryAt: { type: Date },
     payoutRetryCount: { type: Number, min: 0 },
     milestonePayoutDue: { type: Boolean },
@@ -1548,6 +1619,21 @@ const BookingSchema = new Schema({
     match: [TIME_24H_REGEX, "Invalid time format. Expected HH:mm"],
   },
   scheduleTimeZone: { type: String, trim: true, maxlength: 64 },
+  intakeSchedule: {
+    type: new Schema({
+      startDate: { type: Date, required: true },
+      endDate: { type: Date, required: true },
+      bufferEndDate: { type: Date },
+      resources: [{ type: Schema.Types.ObjectId, ref: 'User' }],
+      timeZone: { type: String, trim: true, maxlength: 64 },
+      scheduledAt: { type: Date },
+    }, { _id: false }),
+    default: undefined,
+  },
+  preparationSchedule: {
+    type: PreparationScheduleSchema,
+    default: undefined,
+  },
   actualStartDate: { type: Date },
   actualEndDate: { type: Date },
   rescheduleRequest: {
@@ -1591,6 +1677,8 @@ const BookingSchema = new Schema({
         type: Schema.Types.ObjectId,
         ref: 'User',
       }],
+      /** Renovation RFQ: the preparation window computed for this proposal. */
+      preparationSchedule: { type: PreparationScheduleSchema, default: undefined },
     },
     respondedAt: { type: Date },
     respondedBy: {
@@ -1919,6 +2007,8 @@ const BookingSchema = new Schema({
     type: String
   },
   calendarReleasePending: { type: Boolean, default: undefined },
+  scheduleHoldExpiresAt: { type: Date, default: undefined },
+  needsNewStartDate: { type: Boolean, default: undefined },
   refundPreservesPastPlanning: { type: Boolean, default: undefined },
   notes: {
     type: String,
@@ -1953,6 +2043,8 @@ const BookingSchema = new Schema({
 BookingSchema.index({ customer: 1, status: 1 });
 BookingSchema.index({ project: 1, status: 1 });
 BookingSchema.index({ project: 1, status: 1, scheduledStartDate: 1 });
+BookingSchema.index({ 'intakeSchedule.resources': 1, 'intakeSchedule.startDate': 1 }, { sparse: true });
+BookingSchema.index({ 'preparationSchedule.resources': 1 }, { sparse: true });
 BookingSchema.index({ bookingType: 1, status: 1 });
 BookingSchema.index({ 'location.coordinates': '2dsphere' }); // Geospatial queries
 BookingSchema.index({ createdAt: -1 }); // Sort by creation date
@@ -2002,6 +2094,10 @@ BookingSchema.post("save", async function (doc) {
       await replaceBookingCalendar(doc as unknown as IBooking, session || undefined);
     } else {
       await releaseCalendarReservations("booking", doc._id, session || undefined);
+    }
+    // A cancelled or refunded RFQ also frees its renovation intake slot.
+    if (doc.status === "cancelled" || doc.status === "refunded") {
+      await releaseCalendarReservations("intake", doc._id, session || undefined);
     }
     if (doc.calendarReleasePending) {
       // In the save's own transaction: an unsessioned write to this document

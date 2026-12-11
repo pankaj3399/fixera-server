@@ -122,6 +122,9 @@ export interface IPayment extends Document {
   transferIdempotencyKey?: string;
   transferAttempt?: number;
   transferFailureReason?: string;
+  /** Round 6 A: platform-funded part of the payout (its own transfer, minor units). */
+  balanceTopUpTransferId?: string;
+  balanceTopUpAmount?: number;
   transferAttemptedAt?: Date;
   /** Amount of stripeTransferId in minor units of transferCurrency (19D round 5). */
   transferAmount?: number;
@@ -326,6 +329,8 @@ const PaymentSchema = new Schema<IPayment>(
     transferIdempotencyKey: { type: String },
     transferAttempt: { type: Number, min: 0, default: 0 },
     transferFailureReason: { type: String, maxlength: 1000 },
+    balanceTopUpTransferId: { type: String },
+    balanceTopUpAmount: { type: Number, min: 0 },
     transferAttemptedAt: { type: Date },
     // 19D round 5: the milestone and booking payout writers always set these,
     // but without schema paths Mongoose (strict) dropped them, so every

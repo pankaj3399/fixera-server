@@ -723,8 +723,12 @@ const buildPayments = async (params: {
       || str(baseTransferFallback?.transferCurrency)
       || currency;
     // Stored in minor units of the transfer currency (see paymentFacts).
+    // Round 6 A: a payout above its charge is two transfers; the professional
+    // received both (the charge-funded one and the platform-funded top-up).
+    const sentMinor = num(payment.transferAmount) ?? num(baseTransferFallback?.transferAmount);
+    const topUpMinor = num(payment.balanceTopUpAmount) ?? num(baseTransferFallback?.balanceTopUpAmount);
     const transferAmount = transferAmountInMajorUnits(
-      num(payment.transferAmount) ?? num(baseTransferFallback?.transferAmount),
+      sentMinor != null ? sentMinor + (topUpMinor ?? 0) : null,
       transferCurrency,
     );
     const transferAttemptedAt = iso(payment.transferAttemptedAt)
@@ -820,7 +824,8 @@ const buildPayments = async (params: {
     if (!entry) return;
     if (str(entry.paymentIntentId) && paymentRows.some((payment) => str(payment.stripePaymentIntentId) === str(entry.paymentIntentId))) return;
     const currency = str(entry.currency) || str(booking.payment?.currency) || str(quoteCurrency) || 'EUR';
-    const transferAmount = num(milestone.payoutTransferAmount);
+    const sentMinor = num(milestone.payoutTransferAmount);
+    const transferAmount = sentMinor != null ? sentMinor + (num(milestone.payoutTopUpAmount) ?? 0) : null;
     const transferCurrency = str(milestone.payoutTransferCurrency) || currency;
     // Discount detail is customer-only history (never in __milestoneCharges).
     const discountEntry = viewerRole === 'customer' && Array.isArray(booking.paymentDiscountLedger)
@@ -934,8 +939,12 @@ const buildPayments = async (params: {
     : Array.isArray(booking.paymentDiscountLedger) ? booking.paymentDiscountLedger : [];
   const ledgerChargeFor = (milestone: any, index: number): any | null => {
     if (milestone?.status !== 'paid') return null;
-    const entries = ledgerEntries.filter((entry) =>
-      num(entry?.milestoneIndex) === index && num(entry?.totalWithVat) != null);
+    // Round 6 E: an entry written before entries carried their milestone is
+    // matched by the milestone's paid intent.
+    const paidIntent = str(milestone.paidStripePaymentIntentId) || str(milestone.stripePaymentIntentId);
+    const entries = ledgerEntries.filter((entry) => num(entry?.totalWithVat) != null && (
+      num(entry?.milestoneIndex) === index
+      || (Boolean(paidIntent) && num(entry?.milestoneIndex) == null && str(entry?.paymentIntentId) === paidIntent)));
     return entries.length > 0 ? entries[entries.length - 1] : null;
   };
   const milestones = (Array.isArray(booking.milestonePayments) ? booking.milestonePayments : []).map(
@@ -943,7 +952,12 @@ const buildPayments = async (params: {
       const matchingRows = paymentRows.filter(payment => num(payment.milestoneIndex) === index);
       const settled = matchingRows.find(payment => ['completed', 'partially_refunded', 'refunded'].includes(payment.status));
       const matching = settled || matchingRows.find(payment => ['pending', 'authorized'].includes(payment.status));
-      const ledgerCharge = matching ? null : ledgerChargeFor(milestone, index);
+      const recordedRow = settled || matchingRows.find(payment => payment.status === 'authorized');
+      // Round 6 E (BK-2026-000152): a pending row no longer hides the ledger
+      // entry of the milestone's succeeded charge. The recheck counted that
+      // entry as recorded and changed nothing, while this view kept showing
+      // the milestone as "verifying".
+      const ledgerCharge = recordedRow ? null : ledgerChargeFor(milestone, index);
       const planEntry = milestoneChargePlan.find((entry) => entry.index === index);
       return {
         index,
@@ -957,7 +971,7 @@ const buildPayments = async (params: {
         startedAt: iso(milestone.startedAt),
         completedAt: iso(milestone.completedAt),
         paidAt: iso(milestone.paidAt),
-        customerChargeTotalWithVat: num((settled || matchingRows.find(payment => payment.status === 'authorized'))?.totalWithVat)
+        customerChargeTotalWithVat: num(recordedRow?.totalWithVat)
           ?? (ledgerCharge ? num(ledgerCharge.totalWithVat) : null),
         paymentRowPresent: Boolean(matching),
         expectedCustomerCharge: planEntry ? milestoneCustomerCharge(booking, planEntry, paymentRows) : null,

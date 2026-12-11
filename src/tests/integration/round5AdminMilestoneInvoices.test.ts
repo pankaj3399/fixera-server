@@ -252,4 +252,41 @@ describeDb('round 5: admin payments list for milestone bookings (disposable Mong
     expect(res.body.msg).toBe('Cannot generate invoice for payment with status "pending".');
     expect(mocks.issued).toEqual([]);
   });
+
+  // ── Round 6 D/H ─────────────────────────────────────────────────────────────
+  it('round 6 H: lists every paid milestone, also one whose charge has no Payment row', async () => {
+    const { id } = await seedMilestoneBooking('BK-2026-000152', 'in_progress', { status: 'completed', milestoneIndex: 0 }, ['paid', 'paid', 'pending']);
+    // The second milestone was charged but its row is gone; the ledger knows it.
+    await Payment.collection.deleteOne({ booking: id, milestoneIndex: 1 });
+    await Booking.collection.updateOne({ _id: id }, { $set: { paymentDiscountLedger: [
+      { paymentIntentId: 'pi_m1', milestoneIndex: 1, currency: 'EUR', netAmount: 550, vatAmount: 115.5, totalWithVat: 665.5,
+        platformCommission: 50, professionalPayout: 500 },
+    ], 'milestonePayments.1.paidStripePaymentIntentId': 'pi_m1' } });
+    const rows = await list('BK-2026-000152');
+    expect(rows.map((row) => row.milestoneIndex).sort()).toEqual([0, 1, 2]);
+    const ledgerOnly = rows.find((row) => row.milestoneIndex === 1);
+    expect(ledgerOnly).toMatchObject({ ledgerOnly: true, status: 'completed', totalWithVat: 665.5, professionalPayout: 500,
+      milestoneTitle: 'Phase 2', stripePaymentIntentId: 'pi_m1' });
+    expect(rows.find((row) => row.milestoneIndex === 0)).toMatchObject({ milestoneTitle: 'Phase 1' });
+    expect(ledgerOnly.booking.milestonePayments).toBeUndefined();
+  });
+
+  it('round 6 D: every row carries its refund and the VAT difference customer minus professional', async () => {
+    const { id } = await seedMilestoneBooking('BK-2026-000146', 'cancelled', {
+      status: 'partially_refunded', milestoneIndex: 0, stripePaymentIntentId: 'pi_d0', transferStatus: 'succeeded', professionalPayoutVat: 42,
+    }, ['paid']);
+    await Payment.collection.updateOne({ booking: id, milestoneIndex: 0 }, { $set: { stripePaymentIntentId: 'pi_d0', status: 'partially_refunded',
+      refunds: [
+        { amount: 121, netAmount: 100, vatAmount: 21, kind: 'booking', refundId: 're_d1', status: 'succeeded', refundedAt: new Date() },
+        { amount: 60.5, kind: 'booking', refundId: 're_d2', status: 'failed', refundedAt: new Date() },
+      ] } });
+    const [row] = await list('BK-2026-000146');
+    // Charged VAT 115.50, refunded VAT 21.00: the customer kept paying 94.50.
+    expect(row).toMatchObject({ refundedTotal: 121, refundedVatAmount: 21, customerVatAmount: 94.5,
+      professionalVatAmount: 42, vatDifference: 52.5 });
+    // Before the payout the professional VAT is unknown, so is the difference.
+    await Booking.collection.updateOne({ _id: id }, { $set: { 'payment.transferStatus': 'pending' } });
+    const [pending] = await list('BK-2026-000146');
+    expect(pending).toMatchObject({ customerVatAmount: 94.5, professionalVatAmount: null, vatDifference: null });
+  });
 });

@@ -15,6 +15,7 @@ import { buildOversightTransferStatusExpression, canPayOutPartialRefundRemainder
 import { auditLog } from '../../utils/auditLogger';
 import { maskAnonymizedUser } from '../../utils/accountAnonymity';
 import { isPreCompletionStatus } from '../../utils/refundFinalization';
+import { missingMilestoneEntries, oversightRefundFigures, oversightVatFigures } from '../../utils/adminPaymentOversight';
 
 class ManualInvoiceValidationError extends Error {
   readonly code = 'MANUAL_INVOICE_VALIDATION_ERROR';
@@ -78,6 +79,16 @@ const BOOKING_ARTIFACT_FIELDS = [
 
 const MILESTONE_BOOKING_SELECT = [
   'status', 'milestonePayments.status',
+  // Round 6 D/H: milestone titles, payout VAT and the charge of a paid
+  // milestone without a Payment row (dropped from the response by
+  // withBookingLevelArtifacts).
+  'milestonePayments.title', 'milestonePayments.amount', 'milestonePayments.paidAt',
+  'milestonePayments.paidStripePaymentIntentId', 'milestonePayments.stripePaymentIntentId',
+  'milestonePayments.payoutTransferId', 'milestonePayments.payoutReversedAt', 'milestonePayments.payoutVat',
+  'milestonePayments.payoutTransferredAt',
+  'payment.milestoneIndex', 'payment.stripePaymentIntentId', 'payment.transferStatus', 'payment.professionalPayoutVat',
+  'payment.currency', 'payment.netAmount', 'payment.vatAmount', 'payment.totalWithVat',
+  'payment.platformCommission', 'payment.professionalPayout',
   'payment.status', 'payment.refundAmount', 'payment.milestonePayoutDue',
   ...BOOKING_ARTIFACT_FIELDS.map((field) => `payment.${field}`),
 ].join(' ');
@@ -150,6 +161,69 @@ const withBookingLevelArtifacts = <T extends Record<string, any>>(payment: T): T
     canGenerateBookingInvoice: !isIssuedInvoiceNumber(bookingPayment?.invoiceNumber) && milestoneInvoiceRefusal(booking) === null,
     canGenerateBookingCreditNote: milestoneCreditNoteRefusal(booking) === null,
   };
+};
+
+/** Refund and VAT figures (round 6 D), computed while the booking is still populated. */
+const withOversightFigures = <T extends Record<string, any>>(payment: T): T => {
+  const booking = payment.booking && typeof payment.booking === 'object' ? payment.booking : null;
+  const refunds = oversightRefundFigures(payment);
+  const index = typeof payment.milestoneIndex === 'number' ? payment.milestoneIndex : null;
+  return {
+    ...payment,
+    ...(index != null && !payment.milestoneTitle
+      ? { milestoneTitle: (booking as any)?.milestonePayments?.[index]?.title ?? null }
+      : {}),
+    ...refunds,
+    ...oversightVatFigures(payment, booking, refunds),
+  };
+};
+
+/**
+ * Round 6 H: every paid milestone of a listed milestone booking is shown. A
+ * paid milestone whose charge has no Payment row (only the per-payment ledger
+ * knows it) gets a `ledgerOnly` entry right after its booking's rows.
+ */
+const withEveryPaidMilestone = async (payments: any[]): Promise<any[]> => {
+  const bookings = new Map<string, any>();
+  for (const payment of payments) {
+    const booking = payment.booking;
+    if (booking?._id && Array.isArray(booking.milestonePayments) && booking.milestonePayments.some((m: any) => m?.status === 'paid')) {
+      bookings.set(String(booking._id), booking);
+    }
+  }
+  if (bookings.size === 0) return payments;
+  const ids = [...bookings.keys()].map((id) => new mongoose.Types.ObjectId(id));
+  const [rows, ledgers] = await Promise.all([
+    Payment.find({ booking: { $in: ids }, milestoneIndex: { $ne: null } }).select('booking milestoneIndex').lean(),
+    Booking.find({ _id: { $in: ids } }).select('_id +paymentDiscountLedger').lean(),
+  ]);
+  const indexes = new Map<string, Set<number>>();
+  for (const row of rows as any[]) {
+    const key = String(row.booking);
+    if (!indexes.has(key)) indexes.set(key, new Set());
+    if (typeof row.milestoneIndex === 'number') indexes.get(key)!.add(row.milestoneIndex);
+  }
+  const ledgerOf = new Map((ledgers as any[]).map((doc) => [String(doc._id), doc.paymentDiscountLedger || []]));
+  const result: any[] = [];
+  const added = new Set<string>();
+  payments.forEach((payment, position) => {
+    result.push(payment);
+    const key = payment.booking?._id ? String(payment.booking._id) : null;
+    if (!key || !bookings.has(key) || added.has(key)) return;
+    // After the last listed row of this booking on the page.
+    const laterRow = payments.slice(position + 1).some((other) => other.booking?._id && String(other.booking._id) === key);
+    if (laterRow) return;
+    added.add(key);
+    result.push(...missingMilestoneEntries(bookings.get(key), indexes.get(key) || new Set(), ledgerOf.get(key) || [], {
+      booking: payment.booking,
+      bookingNumber: payment.bookingNumber,
+      customer: payment.customer,
+      professional: payment.professional,
+      method: payment.method,
+      createdAt: payment.createdAt,
+    }));
+  });
+  return result;
 };
 
 export const getPayments = async (req: Request, res: Response) => {
@@ -238,8 +312,10 @@ export const getPayments = async (req: Request, res: Response) => {
       ])
     ]);
 
+    const includeLedgerOnly = !status || status === 'all' || status === 'completed';
+    const listed = includeLedgerOnly ? await withEveryPaidMilestone(payments) : payments;
     const paymentsWithSignedUrls = await Promise.all(
-      payments.map((payment) => withPresignedInvoiceUrls(withBookingLevelArtifacts(payment)))
+      listed.map((payment) => withPresignedInvoiceUrls(withBookingLevelArtifacts(withOversightFigures(payment))))
     ).then((rows) => rows.map((payment) => ({
       ...payment,
       customer: maskAnonymizedUser(payment.customer),

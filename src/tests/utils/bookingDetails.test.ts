@@ -2201,6 +2201,29 @@ describe('milestone charges after the payment row was overwritten (F1-6)', () =>
     expect(details.payments.milestones[1].customerChargeTotalWithVat).toBeNull();
     expect(details.payments.byCurrency).toEqual([expect.objectContaining({ recordedCharged: 4077.27 })]);
   });
+
+  it('round 6 E: a pending row does not hide a paid milestone\'s ledger charge, and an untagged entry matches the paid intent', async () => {
+    // BK-2026-000152: the recheck counted the ledger entry as recorded, while
+    // this view hid it behind the pending row and kept showing "verifying".
+    const m1Row = payment({ milestoneIndex: 0, status: 'completed', stripePaymentIntentId: 'pi_m1', totalWithVat: 4077.27 });
+    const pendingRow = payment({ milestoneIndex: 1, status: 'pending', stripePaymentIntentId: 'pi_new', totalWithVat: 5995.98 });
+    const base = booking({
+      milestonePayments: [
+        { title: 'Deposit', amount: 3000, status: 'paid', dueCondition: 'on_start', paidAt: paidTime, paidStripePaymentIntentId: 'pi_m1' },
+        { title: 'Rest', amount: 5000, status: 'paid', dueCondition: 'on_completion', paidAt: paidTime, stripePaymentIntentId: 'pi_new' },
+        { title: 'Legacy', amount: 1000, status: 'paid', dueCondition: 'on_completion', paidAt: paidTime, paidStripePaymentIntentId: 'pi_legacy' },
+      ],
+      payment: { ...m1Row },
+      __milestoneCharges: [
+        { milestoneIndex: 0, paymentIntentId: 'pi_m1', currency: 'EUR', totalWithVat: 4077.27 },
+        { milestoneIndex: 1, paymentIntentId: 'pi_paid', currency: 'EUR', totalWithVat: 5995.98 },
+        { paymentIntentId: 'pi_legacy', currency: 'EUR', totalWithVat: 1210 },
+      ],
+    });
+    const details = await buildDetails('customer', { booking: base, payments: [m1Row, pendingRow] });
+    expect(details.payments.milestones.map((milestone) => milestone.customerChargeTotalWithVat)).toEqual([4077.27, 5995.98, 1210]);
+    expect(details.payments.notices.map((notice: any) => notice.code)).not.toContain('MILESTONE_PAYMENT_ROW_MISSING');
+  });
 });
 
 describe('day-mode calendar dates (C11-1x)', () => {

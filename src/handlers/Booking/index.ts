@@ -11,6 +11,7 @@ import {
   validateProjectScheduleSelection,
   applyWorkingDayExecutionMode,
   isQuantityDerivedExecution,
+  planRenovationIntake,
 } from "../../utils/scheduleEngine";
 import { resolveAvailability } from "../../utils/availabilityHelpers";
 import { presignS3Url, uploadToS3, generateFileName } from "../../utils/s3Upload";
@@ -45,7 +46,8 @@ import {
   resolveBookingAdminAccess,
   type BookingAdminAccess,
 } from '../../utils/bookingDetails/adminAccess';
-import { buildBookingCalendarKeys, reserveBookingCalendar } from '../../utils/support/bookingCalendar';
+import { buildBookingCalendarKeys, IntakeSlotTakenError, reserveBookingCalendar, reserveIntakeCalendar } from '../../utils/support/bookingCalendar';
+import { formatIntakeWindow } from '../../utils/renovationPlanning';
 import { withAnonymizationWriteFence } from '../../utils/support/accountGuard';
 import {
   captureBookingSnapshotIfMissing,
@@ -59,7 +61,7 @@ import {
   buildBookingListOverview,
   selectedPriceModel,
 } from "../../utils/bookingDetails/overviewRows";
-import { loadOverviewRefundLedgers, loadSettledMilestoneTotals } from "../../utils/paymentRefundLedger";
+import { loadMilestonePayoutSummaries, loadOverviewRefundLedgers, loadSettledMilestoneTotals } from "../../utils/paymentRefundLedger";
 import { bookingServiceExpression, countPaymentsByService, countPaymentsByStatus } from "../../utils/paymentFacetCounts";
 import { safeErrorSummary } from "../../utils/safeErrorLog";
 import { snapshotQuestionDefinitions } from '../../utils/bookingDetails/snapshot';
@@ -1068,6 +1070,18 @@ export const createBooking = async (req: Request, res: Response, next: NextFunct
         bookingData.selectedSubprojectIndex = subprojectIndex;
       }
 
+      // Renovation RFQ: block the intake team for the intake duration plus
+      // intake buffer as soon as the RFQ is submitted, at the earliest time
+      // the whole intake team is free. A failed plan never blocks the RFQ.
+      if (isRfqSubproject) {
+        try {
+          const intake = await planRenovationIntake(String(projectId), subprojectIndex);
+          if (intake) (bookingData as any).intakeSchedule = intake;
+        } catch (intakeError) {
+          console.error('Renovation intake planning failed:', safeErrorSummary(intakeError));
+        }
+      }
+
       if (
         typeof subprojectIndex === "number" &&
         Array.isArray(project.subprojects) &&
@@ -1281,6 +1295,7 @@ export const createBooking = async (req: Request, res: Response, next: NextFunct
       scheduleTimeZone: (bookingData as any).scheduleTimeZone,
     };
     const needsCalendarLock = buildBookingCalendarKeys(calendarBooking).length > 0;
+    let intakeReplans = 0;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         booking = await withAnonymizationWriteFence(
@@ -1291,6 +1306,11 @@ export const createBooking = async (req: Request, res: Response, next: NextFunct
               // in the same transaction as the booking row.
               await reserveBookingCalendar(calendarBooking, session);
             }
+            if ((bookingData as any).intakeSchedule) {
+              // Renovation RFQ: claim the intake slot in the same transaction,
+              // so two RFQs planned at once cannot both take it.
+              await reserveIntakeCalendar(bookingData._id!, (bookingData as any).intakeSchedule, session);
+            }
             const [created] = await Booking.create(
               [bookingData],
               session ? { session } : undefined,
@@ -1300,6 +1320,27 @@ export const createBooking = async (req: Request, res: Response, next: NextFunct
         );
         break;
       } catch (err: any) {
+        if (err instanceof IntakeSlotTakenError && intakeReplans < 3) {
+          // Another RFQ committed this intake slot first: plan again, now
+          // seeing that intake. Without a slot the RFQ is still created.
+          intakeReplans += 1;
+          attempt -= 1;
+          let replanned = null;
+          try {
+            replanned = await planRenovationIntake(String(projectId), (bookingData as any).selectedSubprojectIndex);
+          } catch (intakeError) {
+            console.error('Renovation intake re-planning failed:', safeErrorSummary(intakeError));
+          }
+          if (replanned) (bookingData as any).intakeSchedule = replanned;
+          else delete (bookingData as any).intakeSchedule;
+          continue;
+        }
+        if (err instanceof IntakeSlotTakenError) {
+          console.error('Renovation intake slot kept colliding; RFQ created without an intake');
+          delete (bookingData as any).intakeSchedule;
+          attempt -= 1;
+          continue;
+        }
         if (err?.code === 11000 && (err.keyPattern?.bookingNumber || err.keyPattern?.quotationNumber) && attempt < 2) {
           continue;
         }
@@ -1333,6 +1374,8 @@ export const createBooking = async (req: Request, res: Response, next: NextFunct
           bookingId: populated._id.toString(),
           customerName: populated.customer?.name,
           projectTitle: (populated as any).project?.title,
+          // Renovation RFQ: the intake planned for the intake team.
+          intakeTime: formatIntakeWindow((populated as any).intakeSchedule) || undefined,
         },
       });
     }
@@ -1650,6 +1693,15 @@ export const getMyBookings = async (req: Request, res: Response, next: NextFunct
     } catch (milestoneTotalsError) {
       console.error('Get bookings: milestone payment ledger read failed; milestone paid price left as recorded:', safeErrorSummary(milestoneTotalsError));
     }
+    // Milestone payouts are only shown to the professional (round 6 G).
+    let milestonePayouts: Awaited<ReturnType<typeof loadMilestonePayoutSummaries>> | null = null;
+    if (viewerRole === 'professional') {
+      try {
+        milestonePayouts = await loadMilestonePayoutSummaries(bookings.map((booking) => booking._id as any));
+      } catch (milestonePayoutError) {
+        console.error('Get bookings: milestone payout read failed; milestone payout left as the latest checkout:', safeErrorSummary(milestonePayoutError));
+      }
+    }
     const visibleBookings = bookings.map((booking) => {
       const ownerId = referenceId((booking.project as any)?.professionalId);
       const source = !booking.professional && ownerId && projectOwners.has(ownerId)
@@ -1672,6 +1724,7 @@ export const getMyBookings = async (req: Request, res: Response, next: NextFunct
             viewerRole,
             refundLedgers?.get(String(booking._id)) ?? OVERVIEW_LEDGER_NOT_LOADED,
             settledMilestoneTotals?.get(String(booking._id)) ?? null,
+            milestonePayouts?.get(String(booking._id)) ?? null,
           )
         : null;
       const projectOwnerId = referenceId((booking.project as any)?.professionalId);

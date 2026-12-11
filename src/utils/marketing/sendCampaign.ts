@@ -23,6 +23,8 @@ import {
   sendBrevoCampaignNow,
   syncContactsToList,
   assertBrevoMarketingTemplateContract,
+  assertBrevoMarketingSender,
+  describeMarketingDeliveryFailure,
 } from './brevoMarketing';
 import { signUnsubscribePayload } from './unsubscribeToken';
 
@@ -218,10 +220,31 @@ export async function sendMarketingCampaign(
     return failOwnedCampaign(
       campaignId,
       claimId,
-      'BREVO_API_KEY is not configured',
+      'BREVO_API_KEY is not set on the server. Add the Brevo key to the server environment, or set MARKETING_CAMPAIGN_DRY_RUN=true to test without sending.',
       undefined,
       sendAttempt,
     );
+  }
+
+  if (!isMarketingDryRun()) {
+    // Check the sender before Brevo lists, contacts or drafts are created, so a
+    // configuration problem leaves the campaign editable and names the fix.
+    try {
+      await assertBrevoMarketingSender();
+    } catch (err: any) {
+      console.error('[MARKETING] Campaign sender preflight failed:', {
+        campaignId,
+        error: err?.message || String(err),
+      });
+      return failOwnedCampaign(
+        campaignId,
+        claimId,
+        describeMarketingDeliveryFailure(err) ||
+          'Campaign send failed. Check server logs for details.',
+        undefined,
+        sendAttempt,
+      );
+    }
   }
 
   let members;
@@ -515,7 +538,8 @@ export async function sendMarketingCampaign(
     return failOwnedCampaign(
       campaignId,
       claimId,
-      'Campaign send failed. Check server logs for details.',
+      describeMarketingDeliveryFailure(err) ||
+        'Campaign send failed. Check server logs for details.',
       deliveries,
       sendAttempt,
     );

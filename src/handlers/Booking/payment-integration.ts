@@ -26,8 +26,10 @@ import {
   buildProjectScheduleWindow,
   getBookingScheduleOptions,
   getQuoteScheduleDurationOverride,
+  computePreparationWindow,
   validateProjectScheduleSelection,
 } from '../../utils/scheduleEngine';
+import { getRenovationPlanningResources, isOfflineRenovationPlanning } from '../../utils/renovationPlanning';
 import { applyReschedulePlanReset } from '../../utils/applyReschedulePlanReset';
 import {
   addWarrantyDuration,
@@ -53,6 +55,8 @@ import {
   replaceBookingCalendar,
   releaseBookingCalendar,
 } from '../../utils/support/bookingCalendar';
+import { withCalendarTransactionIfConnected } from '../../utils/support/calendarReservations';
+import { isUnpaidHoldStatus, nextScheduleHoldExpiry } from '../../utils/scheduleHold';
 import User from '../../models/user';
 import WarrantyClaim from '../../models/warrantyClaim';
 import { bookingForRequest, bookingForViewer } from '../../utils/invoiceVisibility';
@@ -257,7 +261,7 @@ export const buildScheduleUpdatePayload = async ({
 > => {
   if (booking.project) {
     const projectId = (booking.project as any)?._id?.toString?.() || String(booking.project);
-    const projectDoc = await Project.findById(projectId).select('subprojects extraOptions');
+    const projectDoc = await Project.findById(projectId).select('subprojects extraOptions category renovationPlanning');
     if (!projectDoc) {
       return {
         success: false,
@@ -290,7 +294,12 @@ export const buildScheduleUpdatePayload = async ({
     // get an execution end, a time zone, a resource plan and calendar
     // reservations like any other booking (FT3-19y). Only an RFQ without
     // quoted durations keeps the date-only fallback.
-    const quoteDurationOverride = isRfqSubproject ? getQuoteScheduleDurationOverride(booking) : undefined;
+    // Renovation with offline planning: the professional plans in their own
+    // system and blocks resources by hand, so Fixtract plans no execution
+    // (date-only start, like an RFQ without quoted durations).
+    const quoteDurationOverride = isRfqSubproject && !isOfflineRenovationPlanning(projectDoc)
+      ? getQuoteScheduleDurationOverride(booking)
+      : undefined;
 
     if (isRfqSubproject && !quoteDurationOverride) {
       const startDate = new Date(scheduledStartDate);
@@ -375,6 +384,14 @@ export const buildScheduleUpdatePayload = async ({
         scheduleData.assignedTeamMembers = window.assignedTeamMembers;
       } else if (Array.isArray(booking.assignedTeamMembers) && booking.assignedTeamMembers.length > 0) {
         scheduleData.assignedTeamMembers = booking.assignedTeamMembers;
+      }
+
+      // Renovation (Fixtract-managed planning): the planning team gets the
+      // quotation's preparation time, from now until the execution may start.
+      const planningResources = quoteDurationOverride ? getRenovationPlanningResources(projectDoc) : [];
+      if (planningResources.length > 0 && quoteDurationOverride?.preparation) {
+        const preparation = await computePreparationWindow(projectId, quoteDurationOverride.preparation as any);
+        if (preparation) scheduleData.preparationSchedule = { ...preparation, resources: planningResources };
       }
     }
 
@@ -1100,6 +1117,38 @@ export const paymentPageBooking = async (rawBookingId: unknown, userId: string, 
   );
 };
 
+/**
+ * Renew an unpaid schedule hold (utils/scheduleHold.ts): re-claim the slot's
+ * reservation keys with a new lease end. Throws SLOT_UNAVAILABLE when the
+ * slot was taken after the previous lease ran out. updatedAt is left alone:
+ * the payment code guards its own writes on it.
+ */
+const renewScheduleHold = async (booking: any) => {
+  const scheduleHoldExpiresAt = nextScheduleHoldExpiry();
+  const candidate = {
+    _id: booking._id,
+    professional: booking.professional?._id || booking.professional,
+    assignedTeamMembers: booking.assignedTeamMembers || [],
+    resourcePlan: booking.resourcePlan || [],
+    scheduledStartDate: booking.scheduledStartDate,
+    scheduledExecutionEndDate: booking.scheduledExecutionEndDate,
+    scheduledBufferStartDate: booking.scheduledBufferStartDate,
+    scheduledBufferEndDate: booking.scheduledBufferEndDate,
+    scheduledStartTime: booking.scheduledStartTime,
+    scheduleTimeZone: booking.scheduleTimeZone,
+    scheduleHoldExpiresAt,
+  };
+  await withCalendarTransactionIfConnected(async (session) => {
+    await replaceBookingCalendar(candidate as any, session);
+    await Booking.updateOne(
+      { _id: booking._id, status: { $in: ['quote_accepted', 'payment_pending'] } },
+      { $set: { scheduleHoldExpiresAt } },
+      { timestamps: false, ...(session ? { session } : {}) },
+    );
+    return true;
+  });
+};
+
 export const ensurePaymentIntent = async (req: Request, res: Response) => {
   try {
     const { bookingId } = req.params;
@@ -1214,6 +1263,22 @@ export const ensurePaymentIntent = async (req: Request, res: Response) => {
         success: false,
         error: { code: 'PAYMENT_PROCESSING', message: 'Your previous payment is still being processed. Try again in a moment.' },
       });
+    }
+    // A customer on the payment page keeps the slot: renew the schedule hold
+    // lease. When it ran out and someone else took the slot, a new start date
+    // is needed before paying.
+    if (!checkout && isUnpaidHoldStatus(booking.status) && booking.scheduleHoldExpiresAt && booking.scheduledStartDate) {
+      try {
+        await renewScheduleHold(booking);
+      } catch (holdError: any) {
+        if (holdError?.code === 'SLOT_UNAVAILABLE') {
+          return res.status(409).json({
+            success: false,
+            error: { code: 'SCHEDULE_HOLD_EXPIRED', message: 'Your start date was taken while you were away. Choose a new start date, then pay.' },
+          });
+        }
+        throw holdError;
+      }
     }
     if (
       booking.payment?.stripeClientSecret &&
@@ -1357,6 +1422,9 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
     if (hasExplicitExtraOptions && !optionsLocked) {
       booking.selectedExtraOptions = scheduleUpdate.data.selectedExtraOptions;
     }
+    // Each (unpaid) schedule selection sets the preparation window; accepted
+    // reschedules keep it, as the preparation is already under way.
+    booking.preparationSchedule = scheduleUpdate.data.preparationSchedule;
 
     if (additionalNotes) {
       booking.rfqData = booking.rfqData || {} as any;
@@ -1393,6 +1461,7 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
       scheduledExecutionEndDate: scheduleUpdate.data.scheduledExecutionEndDate,
       scheduledBufferStartDate: scheduleUpdate.data.scheduledBufferStartDate,
       scheduledBufferEndDate: scheduleUpdate.data.scheduledBufferEndDate,
+      scheduleHoldExpiresAt: nextScheduleHoldExpiry(),
     };
     const proposedConflicts = await findBookingCalendarConflictsForSchedule({
       bookingId: booking._id,
@@ -1436,6 +1505,10 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
     booking.payment = undefined;
     booking.status = 'quote_accepted';
     booking.checkoutRevision = (booking.checkoutRevision || 0) + 1;
+    // The picked slot is held while the customer pays, as a lease: it stops
+    // blocking if the booking is still unpaid when the lease ends
+    // (utils/scheduleHold.ts). The payment page renews it.
+    booking.scheduleHoldExpiresAt = candidate.scheduleHoldExpiresAt;
     booking.$where = expectedWrite;
 
     const updatedBooking = await withAnonymizationWriteFence([userId], async (session) => {
@@ -1541,7 +1614,9 @@ export const requestBookingReschedule = async (req: Request, res: Response) => {
     }
 
     const completedRescheduleCount = (booking.rescheduleHistory || []).length;
-    if (completedRescheduleCount >= MAX_RESCHEDULES_PER_BOOKING) {
+    // Dates lost to an expired schedule hold were never the parties' choice:
+    // finding new ones does not count against the reschedule limit.
+    if (!(booking as any).needsNewStartDate && completedRescheduleCount >= MAX_RESCHEDULES_PER_BOOKING) {
       return res.status(409).json({
         success: false,
         error: {
@@ -1614,6 +1689,7 @@ export const requestBookingReschedule = async (req: Request, res: Response) => {
         // The zone the proposed start was built in: emails print it in that
         // zone and accepting the proposal moves the booking to it.
         ...(proposedSchedule.data.scheduleTimeZone ? { scheduleTimeZone: proposedSchedule.data.scheduleTimeZone } : {}),
+        ...(proposedSchedule.data.preparationSchedule ? { preparationSchedule: proposedSchedule.data.preparationSchedule } : {}),
       },
     } as any;
     booking.statusHistory = booking.statusHistory || [];
@@ -1808,6 +1884,12 @@ export const respondToBookingReschedule = async (req: Request, res: Response) =>
       // in that zone (emails, reminders, documents).
       if ((proposedSchedule as any).scheduleTimeZone) booking.scheduleTimeZone = (proposedSchedule as any).scheduleTimeZone;
       applyScheduleFields(booking, proposedSchedule || {});
+      // Renovation RFQ: a preparation the planning team already started is
+      // carried over unchanged. A booking without one (scheduled before
+      // preparation windows existed) takes the one computed for the proposal.
+      if (!booking.preparationSchedule?.startDate && (proposedSchedule as any)?.preparationSchedule?.startDate) {
+        booking.preparationSchedule = (proposedSchedule as any).preparationSchedule;
+      }
       // Client bug list #9b: the new start date overrules earlier manual
       // planning (day-mode only; hour-mode planning stays untouched).
       await applyReschedulePlanReset(booking, (req as any).user._id, proposedSchedule.resourcePlan, previousResourcePlan, {
@@ -1824,6 +1906,8 @@ export const respondToBookingReschedule = async (req: Request, res: Response) =>
         scheduledBufferEndDate: booking.scheduledBufferEndDate,
       };
       booking.status = 'booked';
+      // The agreed dates replace dates lost to an expired schedule hold.
+      (booking as any).needsNewStartDate = undefined;
       booking.statusHistory = booking.statusHistory || [];
       booking.statusHistory.push(
         createStatusHistoryEntry('booked', (req as any).user._id, 'Customer accepted the rescheduling request')

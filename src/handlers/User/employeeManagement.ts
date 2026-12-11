@@ -254,7 +254,7 @@ export const getEmployees = async (req: Request, res: Response, next: NextFuncti
         const employeesWithBookingBlocks = await Promise.all(
             employees.map(async (member) => {
                 // Display-only team calendar: completed bookings render in their colour.
-                const bookingBlockedRanges = await buildBookingBlockedRanges(member._id as mongoose.Types.ObjectId, { includeCompleted: true });
+                const bookingBlockedRanges = await buildBookingBlockedRanges(member._id as mongoose.Types.ObjectId, { includeCompleted: true, includePreparation: true });
 
                 // Normalize blockedRanges dates to ISO strings
                 const normalizedBlockedRanges = (member.blockedRanges || []).map((range: any) => ({

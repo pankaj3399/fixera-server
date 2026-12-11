@@ -27,6 +27,17 @@ export interface VatLineCalculation {
 
 const roundMoney = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
 
+/**
+ * A VAT rate as a tax authority states it: at most two decimals (21, 6, 8.1,
+ * 5.5). A rate derived from rounded amounts (VAT over net) carries rounding
+ * noise such as 20.999, which no Odoo tax and no EN16931 tax category matches.
+ */
+export const normalizeVatRate = (value: unknown): number => {
+  const rate = Number(value);
+  if (!Number.isFinite(rate)) return 0;
+  return Math.round((rate + Number.EPSILON) * 100) / 100;
+};
+
 export const calculateVatFromPricingLines = (
   lines: VatPricingLineInput[],
   discountedNetAmount?: number
@@ -73,7 +84,13 @@ export const calculateVatFromPricingLines = (
   });
 
   const vatAmount = roundMoney(vatBreakdown.reduce((sum, line) => sum + line.vatAmount, 0));
-  const effectiveVatRate = targetNet > 0 ? Math.round((vatAmount / targetNet) * 100000) / 1000 : 0;
+  // One rate on every line is the rate itself. Only a mix of rates gets a
+  // blended rate, rounded to two decimals: VAT over net of rounded amounts is
+  // never exact (20.999 for a 21% booking after a discount).
+  const lineRates = new Set(vatBreakdown.map((line) => normalizeVatRate(line.vatRate)));
+  const effectiveVatRate = lineRates.size === 1
+    ? [...lineRates][0]
+    : targetNet > 0 ? normalizeVatRate((vatAmount / targetNet) * 100) : 0;
 
   return {
     netAmount: targetNet,

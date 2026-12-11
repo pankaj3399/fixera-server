@@ -254,6 +254,28 @@ describe("ensurePartialRefundCreditArtifacts", () => {
     expect(supText).toContain("21.01");
   });
 
+  it("round 6 B: a credit that has no exact 21% split keeps 21% VAT in the UBL and the Odoo lines", async () => {
+    mocks.bookingFindById.mockImplementation(() => chainQuery(baseBooking(basePayment())));
+    expect(await ensurePartialRefundCreditArtifacts("booking-1")).toBe("credited");
+    const xmlTexts = mocks.upload.mock.calls
+      .filter((call) => String(call[1]).endsWith(".xml"))
+      .map((call) => (call[0] as Buffer).toString("utf8"));
+    const fixXml = xmlTexts.find((xml) => xml.includes("FIX-CN-")) || "";
+    const subtotal = fixXml.match(/<cac:TaxSubtotal>([\s\S]*?)<\/cac:TaxSubtotal>/)?.[1] || "";
+    expect(subtotal).toContain("<cbc:Percent>21.00</cbc:Percent>");
+    expect(subtotal).toMatch(/<cbc:TaxableAmount[^>]*>-?17\.36</);
+    expect(subtotal).toMatch(/<cbc:TaxAmount[^>]*>-?3\.64</);
+    expect(fixXml).toMatch(/<cbc:TaxInclusiveAmount[^>]*>-?21\.00</);
+    // Every Odoo line carries a statutory rate, so each maps to an Odoo tax.
+    for (const [args] of mocks.peppol.mock.calls as any[]) {
+      expect(args.lineItems.length).toBeGreaterThan(0);
+      for (const line of args.lineItems) expect(line.vatRate).toBe(21);
+      expect(args.vatRate).toBe(21);
+    }
+    const customer = (mocks.peppol.mock.calls as any[]).find(([args]) => args.side === "customer")?.[0];
+    expect(customer.totalWithVat).toBe(21);
+  });
+
   it("is idempotent: a retry never issues a second credit note", async () => {
     mocks.bookingFindById.mockImplementation(() =>
       chainQuery(
@@ -434,6 +456,62 @@ describe("ensurePartialRefundCreditArtifacts", () => {
     }));
     await expect(ensurePartialRefundCreditArtifacts('booking-1')).rejects.toThrow('claim expired');
     expect(mocks.peppol).not.toHaveBeenCalled();
+  });
+
+  it("round 6 F: a refund of only an earlier milestone after the invoice credits it, UBL with its 21% VAT", async () => {
+    // The current checkout (Phase 1) was not refunded; the Voorschot was,
+    // on its own charge, after the invoice was issued.
+    const doc: any = baseBooking(basePayment({
+      status: "completed", refundAmount: undefined, refundReason: undefined, refundedAt: undefined,
+      milestoneIndex: 1, stripePaymentIntentId: "pi_p1", netAmount: 300, vatAmount: 63, totalWithVat: 363,
+      invoiceSettlementBasis: {
+        customer: { netAmount: 500, vatAmount: 105, totalWithVat: 605, refundAmount: 0 },
+        supplier: { netAmount: 500, vatAmount: 105, totalWithVat: 605, refundAmount: 0 },
+      },
+    }));
+    doc.milestonePayments = [
+      { title: "Voorschot", amount: 200, status: "paid", paidStripePaymentIntentId: "pi_v0" },
+      { title: "Phase 1", amount: 300, status: "paid", paidStripePaymentIntentId: "pi_p1" },
+    ];
+    const rows = [
+      { status: "refunded", milestoneIndex: 0, stripePaymentIntentId: "pi_v0", netAmount: 200, vatAmount: 42, vatRate: 21,
+        totalWithVat: 242, professionalPayout: 200,
+        refunds: [{ refundId: "re_m0", amount: 242, netAmount: 200, vatAmount: 42, reason: "Customer cancelled",
+          refundedAt: new Date("2026-12-01T00:00:00Z") }] },
+      { status: "completed", milestoneIndex: 1, stripePaymentIntentId: "pi_p1", netAmount: 300, vatAmount: 63, vatRate: 21,
+        totalWithVat: 363, professionalPayout: 300, refunds: [] },
+    ];
+    mocks.paymentFind.mockReturnValue(chainQuery(rows));
+    mocks.bookingFindById.mockImplementation(() => chainQuery(doc));
+    mocks.bookingUpdateOne.mockImplementation(applyBookingUpdate(doc));
+
+    // Before: "skip" (the current checkout was not partially refunded).
+    expect(await ensurePartialRefundCreditArtifacts("booking-1")).toBe("credited");
+    const xmls = mocks.upload.mock.calls.filter(call => String(call[1]).endsWith(".xml")).map(call => (call[0] as Buffer).toString());
+    expect(xmls).toHaveLength(2);
+    const fixXml = xmls.find((xml) => xml.includes("FIX-CN-")) || "";
+    expect(fixXml).toContain("FIX-2026-000001");
+    expect(fixXml).toContain('<cbc:TaxInclusiveAmount currencyID="EUR">-242.00</cbc:TaxInclusiveAmount>');
+    const subtotal = fixXml.match(/<cac:TaxSubtotal>([\s\S]*?)<\/cac:TaxSubtotal>/)?.[1] || "";
+    expect(subtotal).toContain("<cbc:Percent>21.00</cbc:Percent>");
+    expect(subtotal).toMatch(/<cbc:TaxableAmount[^>]*>-?200\.00</);
+    expect(subtotal).toMatch(/<cbc:TaxAmount[^>]*>-?42\.00</);
+    expect(fixXml).toContain("Customer cancelled");
+
+    // A retry never issues a second pair.
+    mocks.upload.mockClear();
+    expect(await ensurePartialRefundCreditArtifacts("booking-1")).toBe("credited");
+    expect(mocks.upload).not.toHaveBeenCalled();
+  });
+
+  it("round 6 F: an earlier milestone refund before the invoice exists issues no credit", async () => {
+    const doc: any = baseBooking(basePayment({ status: "authorized", refundAmount: undefined,
+      invoiceNumber: undefined, invoiceUrl: undefined, supplierInvoiceNumber: undefined, supplierInvoiceUrl: undefined }));
+    doc.milestonePayments = [{ title: "Voorschot", amount: 200, status: "paid" }, { title: "Phase 1", amount: 300, status: "paid" }];
+    mocks.paymentFind.mockReturnValue(chainQuery([{ status: "refunded", milestoneIndex: 0, refunds: [{ refundId: "re_m0", amount: 242 }] }]));
+    mocks.bookingFindById.mockImplementation(() => chainQuery(doc));
+    expect(await ensurePartialRefundCreditArtifacts("booking-1")).toBe("skip");
+    expect(mocks.upload).not.toHaveBeenCalled();
   });
 
   it("returns generate when no invoice exists yet", async () => {

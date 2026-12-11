@@ -78,6 +78,8 @@ export interface ICancellationRequest extends Document {
    * this amount instead of recomputing it from the already-reduced balance.
    */
   refundCashAttempt?: number;
+  /** Round 6 F: how that cash was split over the paid milestone charges (current checkout first). */
+  refundCashPlan?: Array<{ index: number | null; amount: number; current?: boolean }>;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -146,6 +148,10 @@ const CancellationRequestSchema = new Schema<ICancellationRequest>(
     refundAmount: { type: Number, min: 0 },
     refundedAt: { type: Date },
     refundCashAttempt: { type: Number, min: 0 },
+    refundCashPlan: {
+      type: [{ _id: false, index: { type: Number, default: null }, amount: { type: Number, min: 0 }, current: { type: Boolean } }],
+      default: undefined,
+    },
   },
   { timestamps: true }
 );

@@ -36,6 +36,7 @@ import {
 } from '../../utils/paymentRefundLedger';
 import { refundCountsAsCash } from '../../utils/paymentRefunds';
 import { SYSTEM_USER_ID } from '../../constants/system';
+import { settlePaidScheduleHoldSafely } from '../../utils/scheduleHoldSettlement';
 import { safeErrorSummary } from '../../utils/safeErrorLog';
 
 const WEBHOOK_PROCESSING_LEASE_MS = 5 * 60 * 1000;
@@ -692,6 +693,12 @@ async function handlePaymentIntentSucceeded(paymentIntent: Stripe.PaymentIntent,
         await repairPaymentRow(bookingId, paymentIntent);
         await applyPaidCheckoutBenefits(bookingId, paymentIntent.id, now);
         return;
+      }
+
+      if (statusChangedToBooked && (updated as any).scheduleHoldExpiresAt) {
+        // Paid after the one-hour start date hold ran out: claim the dates
+        // again, or ask for a new start date when someone else took them.
+        await settlePaidScheduleHoldSafely(updated._id);
       }
 
       // 19E round 5: durable charge record first (see above).
@@ -1414,7 +1421,18 @@ async function handleDisputeClosed(dispute: Stripe.Dispute) {
 /**
  * Handle transfer.created event
  */
+/**
+ * Round 6 A: the platform-funded part of a payout is its own transfer,
+ * recorded on the booking (or milestone) when it is created. Its webhooks
+ * must never stand in for the payout transfer: a created top-up would
+ * overwrite the payout transfer id, and a reversed one (a later refund
+ * reverses it pro rata) would mark the whole payout failed.
+ */
+const isPayoutTopUp = (transfer: Stripe.Transfer): boolean =>
+  ['payout_balance_top_up', 'milestone_payout_top_up'].includes(String(transfer.metadata?.type || ''));
+
 async function handleTransferCreated(transfer: Stripe.Transfer) {
+  if (isPayoutTopUp(transfer)) return;
   const bookingId = transfer.metadata.bookingId;
   const sourceTransaction = typeof transfer.source_transaction === 'string' ? transfer.source_transaction : undefined;
   const booking = bookingId
@@ -1488,6 +1506,10 @@ async function handleTransferCreated(transfer: Stripe.Transfer) {
  * Handle transfer.reversed event
  */
 async function handleTransferReversed(transfer: Stripe.Transfer, failureKind: 'reversed' | 'failed' = 'reversed') {
+  if (isPayoutTopUp(transfer)) {
+    console.warn(`Payout top-up transfer ${transfer.id} ${failureKind} for booking ${transfer.metadata?.bookingId}`);
+    return;
+  }
   const bookingId = transfer.metadata.bookingId;
   const sourceTransaction = typeof transfer.source_transaction === 'string' ? transfer.source_transaction : undefined;
   const booking = bookingId

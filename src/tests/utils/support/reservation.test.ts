@@ -13,9 +13,11 @@ vi.mock('../../../models/supportTicket', () => ({
   default: { create: ticketCreate },
 }));
 
-vi.mock('../../../models/calendarReservation', () => ({
-  default: { insertMany, deleteMany },
-}));
+vi.mock('../../../models/calendarReservation', () => {
+  // Writers first look for stale (expired, unpaid) booking holds; none here.
+  const noRows = () => Object.assign(Promise.resolve([]), { session() { return this; } });
+  return { default: { insertMany, deleteMany, find: () => ({ select: () => ({ lean: noRows }) }) } };
+});
 
 vi.mock('../../../utils/counterSequence', () => ({
   getNextSequence: nextSequence,

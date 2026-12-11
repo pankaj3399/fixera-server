@@ -118,9 +118,11 @@ const SUBMITTABLE = {
     _id: new Types.ObjectId(),
     name: 'Standard package',
     description: 'Standard bathroom package',
-    pricing: { type: 'fixed', amount: 4500 },
+    // Renovation is RFQ-only and needs an intake team (submit checks).
+    pricing: { type: 'rfq' },
   }],
   resources: [String(PRO)],
+  intakeMeeting: { enabled: true, resources: [String(PRO)] },
 };
 
 /** An approved published project being resubmitted; `snapshot` overrides the approved snapshot. */

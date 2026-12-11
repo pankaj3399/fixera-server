@@ -1646,7 +1646,9 @@ export const sendNotificationEmail = async (params: {
 
 // Professional receives RFQ notification
 export const sendRfqReceivedEmail = async (
-  profEmail: string, profName: string, customerName: string, serviceType: string, bookingId: string
+  profEmail: string, profName: string, customerName: string, serviceType: string, bookingId: string,
+  /** Renovation RFQ: the intake planned for the intake team. */
+  intakeTime?: string,
 ): Promise<boolean> => {
   const content = `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
@@ -1656,6 +1658,9 @@ export const sendRfqReceivedEmail = async (
         <p style="color: #666; line-height: 1.6;">
           You have received a new Request for Quote from <strong>${escapeHtml(customerName)}</strong> for <strong>${escapeHtml(serviceType)}</strong>.
         </p>
+        ${intakeTime ? `<p style="color: #666; line-height: 1.6;">
+          Intake meeting: <strong>${escapeHtml(intakeTime)}</strong>. It is in your intake team's calendars.
+        </p>` : ''}
         <p style="color: #666; line-height: 1.6;">
           Please review the details and respond within a reasonable timeframe.
         </p>

@@ -296,6 +296,12 @@ export const effectiveVatRateForCredit = (
   const net = Number(netAmount) || 0;
   const vat = Number(vatAmount) || 0;
   if (!(net > 0) || !(vat > 0)) return 0;
+  // The statutory rate wins when it reproduces the VAT within a cent: Odoo
+  // only knows the 21% tax, so a credit at 20.97% found no tax and reached
+  // Odoo and the UBL without VAT. The credit keeps its stated VAT amount; the
+  // cent is rounding, which EN16931 BR-CO-17 tolerates.
+  const nominal = Math.round((Number(fallbackRate) || 0) * 100) / 100;
+  if (nominal > 0 && nominal <= 100 && Math.abs(money((net * nominal) / 100) - money(vat)) <= 0.011) return nominal;
   const raw = (vat / net) * 100;
   for (const delta of [0, 0.01, -0.01, 0.02, -0.02, 0.03, -0.03, 0.04, -0.04, 0.05, -0.05, 0.1, -0.1]) {
     const candidate = money(raw + delta);

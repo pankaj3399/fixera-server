@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   getInvoiceVatRates,
+  resolveOdooTaxId,
   resolvePeppolRecipient,
   toPeppolParticipantId,
   validateOdooTaxCoverage,
@@ -75,5 +76,18 @@ describe("resolvePeppolRecipient (per actual recipient, not both-BE)", () => {
     expect(getInvoiceVatRates([{ vatRate: 21 }, { vatRate: 21 }, { vatRate: 0 }, {}])).toEqual([21]);
     expect(getInvoiceVatRates([{ vatRate: 21 }, { vatRate: 6 }])).toEqual([6, 21]);
     expect(getInvoiceVatRates([{}])).toEqual([]);
+  });
+
+  it("maps a rate with rounding noise to the Odoo tax of its statutory rate", () => {
+    // Round 6 item I: "Missing active Odoo sales tax for VAT rates 20.999".
+    expect(getInvoiceVatRates([{ vatRate: 20.999 }, { vatRate: 21 }])).toEqual([21]);
+    expect(validateOdooTaxCoverage({ taxIdsByRate: { "21": 1 } }, [20.999], false).ok).toBe(true);
+    expect(validateOdooTaxCoverage({ taxIdsByRate: { "21": 1 } }, [20.98], false).ok).toBe(true);
+    expect(resolveOdooTaxId({ "21": 1, "6": 3 }, 20.999)).toBe(1);
+    expect(resolveOdooTaxId({ "21": 1, "6": 3 }, 6.001)).toBe(3);
+    // Two statutory rates stay apart: 8 is not 8.1 and 15.5 is no tax at all.
+    expect(resolveOdooTaxId({ "8.1": 4 }, 8)).toBeUndefined();
+    expect(resolveOdooTaxId({ "21": 1, "6": 3 }, 15.5)).toBeUndefined();
+    expect(resolveOdooTaxId({ "21": 1 }, 0)).toBeUndefined();
   });
 });

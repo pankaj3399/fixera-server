@@ -58,6 +58,9 @@ const hasResourcePlan = (booking: any): boolean =>
  */
 export const retainPastScheduledWindow = (booking: any, now: Date = new Date()): number => {
   if (!booking || hasResourcePlan(booking)) return 0;
+  // Dates lost to an expired schedule hold belong to another booking now;
+  // nothing of that window was ever worked or held.
+  if (booking.needsNewStartDate) return 0;
   const start = booking.scheduledStartDate ? new Date(booking.scheduledStartDate) : null;
   const rawEnd = booking.scheduledExecutionEndDate || booking.executionEndDate;
   const end = rawEnd ? new Date(rawEnd) : null;

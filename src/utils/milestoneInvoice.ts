@@ -115,7 +115,12 @@ export const normalizeInvoiceBasis = (
   // Admit any positive refund up to the service total (plus float dust): the
   // split clamps to the total and money() rounds a sub-cent remainder to zero,
   // so no cent is ever silently dropped — the block is always shown.
-  if (payment.status === "partially_refunded" && refundAmount > 0 && serviceTotal > 0
+  // Round 6 F: a refund request refunds earlier milestones on their own
+  // charges; when the current checkout itself was not refunded (an unpaid
+  // checkout was open), those refund facts still reduce the invoice.
+  const refundApplies = payment.status === "partially_refunded"
+    || (milestoneActive && payment.status !== "refunded" && refundFacts.length > 0);
+  if (refundApplies && refundAmount > 0 && serviceTotal > 0
     && refundAmount - serviceTotal < 0.005) {
     const adjusted = computePostRefundInvoicePayment({
       netAmount: serviceNet,

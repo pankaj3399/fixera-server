@@ -660,6 +660,9 @@ describe('non-admin booking response serialization', () => {
       milestonePayments: rawMilestones(),
       project: { title: 'Project' },
     };
+    // Round 6 F: the offer reads each paid milestone's recorded charge.
+    mocks.bookingFindById.mockReturnValue(query({ _id: 'booking-1', paymentDiscountLedger: [] }));
+    mocks.paymentFind.mockReturnValue(query([]));
     mocks.cancellationFind.mockReturnValue(
       query([
         {

@@ -6,7 +6,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
  * refund, payout and reconcile", on real Mongo (replica set). Each test
  * forces the interleaving the thread describes; Stripe is a stand-in.
  *
- * 1. A milestone completed while its refund is computed is not refunded.
+ * 1. The refund amount is read under the booking's refund lease (round 6 F:
+ *    a completed milestone is refundable too, so completing it meanwhile no
+ *    longer changes the amount).
  * 2. A zero-cash cancellation is committed atomically, or stays retryable.
  * 3. A refund waits for a payout transfer whose outcome is unknown.
  * 4. A reopen never clears a milestone whose charge is recorded meanwhile.
@@ -29,7 +31,9 @@ const stripeMocks = vi.hoisted(() => ({
 
 vi.mock('../../services/stripe', () => ({
   stripe: {
-    paymentIntents: { create: stripeMocks.intentCreate, retrieve: stripeMocks.intentRetrieve, cancel: stripeMocks.intentCancel, update: vi.fn() },
+    paymentIntents: { create: stripeMocks.intentCreate, retrieve: stripeMocks.intentRetrieve, cancel: stripeMocks.intentCancel, update: vi.fn(),
+      // Stripe's search (round 6 E: without it nothing is reopened).
+      search: vi.fn(async () => ({ data: [] })) },
     charges: { retrieve: stripeMocks.chargeRetrieve },
     balanceTransactions: { retrieve: vi.fn() },
     transfers: { create: stripeMocks.transferCreate, createReversal: vi.fn() },
@@ -180,7 +184,7 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
   });
 
   // ── 1 ──────────────────────────────────────────────────────────────────────
-  it('1: a milestone completed while its refund is being decided is not refunded', async () => {
+  it('1 / round 6 F: a milestone completed while its refund is being decided is still refunded on its own charge', async () => {
     const id = await seed(
       [{ status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_v0' },
         { status: 'paid', workStatus: 'in_progress', paidStripePaymentIntentId: 'pi_v1', stripePaymentIntentId: 'pi_v1' }],
@@ -203,9 +207,10 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
     const res = await approve(id);
     expect(completed.statusCode).toBe(200);
     expect(res.statusCode).toBe(200);
-    // Before: 605.00 refunded for the completed Phase 1.
-    expect(stripeMocks.refundCreate).not.toHaveBeenCalled();
-    expect(res.body.data.refundAmount).toBe(0);
+    // Round 5 refunded nothing here (a completed milestone was not
+    // refundable). Round 6 F: both paid milestones, each on its own charge.
+    expect(stripeMocks.refundCreate.mock.calls.map(([params]) => [params.payment_intent, params.amount])).toEqual([['pi_v1', 60500], ['pi_v0', 60500]]);
+    expect(res.body.data.refundAmount).toBe(1210);
     const stored: any = await Booking.findById(id).lean();
     expect(stored.milestonePayments[1].workStatus).toBe('completed');
     expect(stored.refundLease).toBeUndefined();
@@ -229,10 +234,12 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
 
   // ── 2 ──────────────────────────────────────────────────────────────────────
   it('2: a zero-cash cancellation whose booking write fails stays retryable, then commits whole', async () => {
-    // Voorschot paid and completed, Phase 1 checkout open and unpaid: nothing
-    // is refundable in cash, the booking ends and the deposit is paid out.
+    // Voorschot paid, completed and already paid out (round 6 F: a paid
+    // milestone is refundable unless it was paid out), Phase 1 checkout open
+    // and unpaid: nothing is refundable in cash and the booking ends.
     const id = await seed(
-      [{ status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_v0' }, { workStatus: 'in_progress' }],
+      [{ status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_v0', payoutTransferId: 'tr_v0', payoutTransferredAt: new Date() },
+        { workStatus: 'in_progress' }],
       { status: 'pending', milestoneIndex: 1, stripePaymentIntentId: 'pi_open' },
     );
     await row(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });

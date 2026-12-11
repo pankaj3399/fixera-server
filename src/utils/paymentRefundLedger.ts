@@ -1,9 +1,7 @@
 import { Types } from 'mongoose';
 import Payment from '../models/payment';
-import {
-  basePaymentRowDefaults,
-  basePaymentRowFilter,
-} from './paymentRefunds';
+import { basePaymentRowDefaults } from './paymentRefunds';
+import { paymentRowFilter } from './paymentRowFilter';
 import {
   overviewLedgerFromPaymentRows,
   type OverviewRefundLedger,
@@ -13,9 +11,21 @@ const str = (value: unknown): string | null =>
   typeof value === 'string' && value.trim() ? value : null;
 
 /**
+ * The Payment row that holds the refund ledger of `booking.payment`'s charge:
+ * the booking-level row, or on a milestone booking the row of the current
+ * milestone checkout (round 6). The booking-level row of a milestone booking
+ * would copy the milestone's PaymentIntent id, which the unique intent index
+ * refuses, so the refund fact was silently dropped (recordBasePaymentRefund
+ * returned false) and only the booking aggregate knew about it.
+ */
+export const refundLedgerRowFilter = (booking: any): { booking: any; milestoneIndex: number | null } =>
+  paymentRowFilter(booking);
+
+/**
  * Load every Payment row that represents the booking-level charge. A legacy
  * row may omit `milestoneIndex`; a milestone row has a numeric index. Rows for
- * another PaymentIntent (milestones/extra-cost) are excluded.
+ * another PaymentIntent (milestones/extra-cost) are excluded; the milestone
+ * row of the charge itself (same intent) holds that charge's refunds.
  */
 export const loadBasePaymentRows = async (
   booking: any,
@@ -29,7 +39,9 @@ export const loadBasePaymentRows = async (
   return (rows as any[]).filter((row) => {
     if (!row || typeof row !== 'object') return false;
     if (row.milestoneIndex !== null && row.milestoneIndex !== undefined
-      && Number.isFinite(Number(row.milestoneIndex))) return false;
+      && Number.isFinite(Number(row.milestoneIndex))) {
+      return Boolean(intent && str(row.stripePaymentIntentId) === intent);
+    }
     return true;
   }).filter((row) => {
     if (!intent) return true;
@@ -53,9 +65,10 @@ export const loadOverviewRefundLedgers = async (
   const ids = [...new Set(bookingIds.map((id) => String(id)))].filter((id) => Types.ObjectId.isValid(id));
   const ledgers = new Map<string, OverviewRefundLedger>();
   if (ids.length === 0) return ledgers;
+  // Every row: a milestone booking records its refunds on the milestone row
+  // of the refunded charge (see refundLedgerRowFilter).
   const rows = await Payment.find({
     booking: { $in: ids.map((id) => new Types.ObjectId(id)) },
-    milestoneIndex: null,
   })
     .select('_id booking refunds.amount refunds.kind refunds.status refunds.refundId refunds.refundedAt')
     .lean();
@@ -90,7 +103,7 @@ export const updateBasePaymentRefundStatus = async (
   const id = str(refundId);
   if (!id || !str(status)) return false;
   const result = await Payment.updateOne(
-    { ...basePaymentRowFilter(booking), 'refunds.refundId': id },
+    { ...refundLedgerRowFilter(booking), 'refunds.refundId': id },
     { $set: { 'refunds.$.status': status } },
   );
   return result.matchedCount > 0;
@@ -103,7 +116,7 @@ export const recordBasePaymentRefund = async (params: {
 }): Promise<boolean> => {
   const { booking, refund } = params;
   const refundId = str(refund?.refundId);
-  const baseFilter: Record<string, any> = basePaymentRowFilter(booking);
+  const baseFilter: Record<string, any> = refundLedgerRowFilter(booking);
   const setFields: Record<string, any> = { ...(params.set || {}) };
 
   const makeFilter = () => {
@@ -168,4 +181,73 @@ export const loadSettledMilestoneTotals = async (
     totals.set(String(row._id), Math.round((sum + Number.EPSILON) * 100) / 100);
   }
   return totals;
+};
+
+/**
+ * Payout facts of each milestone booking (round 6 G): the professional
+ * payout summed over every paid milestone (the current checkout's recorded
+ * share, else the milestone's ledger entry, as the payout itself reads them)
+ * and the latest actual transfer date of any milestone. Bookings without a
+ * paid milestone with a recorded payout are absent from the map.
+ */
+/** The current checkout's refund net of the customer VAT, capped at its payout. */
+const currentRefundNet = (payment: any, payout: number): number => {
+  const refund = Number(payment?.refundAmount);
+  if (!(refund > 0)) return 0;
+  const total = Number(payment?.totalWithVat);
+  const net = payment?.netAmount != null && Number.isFinite(Number(payment.netAmount))
+    ? Number(payment.netAmount)
+    : Number(payment?.totalWithVat) - Number(payment?.vatAmount);
+  const refundNet = Number.isFinite(net) && total > 0 && net > 0 && net <= total ? refund * (net / total) : refund;
+  return Math.min(payout, refundNet);
+};
+
+export const loadMilestonePayoutSummaries = async (
+  bookingIds: Array<Types.ObjectId | string>,
+): Promise<Map<string, { payout: number; currentPayout: number; payoutDate: string | null }>> => {
+  const ids = [...new Set(bookingIds.map((id) => String(id)))].filter((id) => Types.ObjectId.isValid(id));
+  const summaries = new Map<string, { payout: number; currentPayout: number; payoutDate: string | null }>();
+  if (ids.length === 0) return summaries;
+  const { default: Booking } = await import('../models/booking');
+  const rows = await Booking.find({ _id: { $in: ids.map((id) => new Types.ObjectId(id)) }, 'milestonePayments.0': { $exists: true } })
+    .select('_id milestonePayments payment.milestoneIndex payment.stripePaymentIntentId payment.professionalPayout payment.transferredAt'
+      + ' payment.refundAmount payment.totalWithVat payment.netAmount payment.vatAmount +paymentDiscountLedger')
+    .lean();
+  for (const row of rows as any[]) {
+    const ledger: any[] = Array.isArray(row.paymentDiscountLedger) ? row.paymentDiscountLedger : [];
+    const currentIntent = row.payment?.stripePaymentIntentId;
+    let payout = 0;
+    let currentPayout = 0;
+    let counted = 0;
+    let latest = 0;
+    (row.milestonePayments || []).forEach((milestone: any, index: number) => {
+      if (milestone?.status !== 'paid') return;
+      const intentId = String(milestone.paidStripePaymentIntentId || milestone.stripePaymentIntentId || '');
+      const isCurrent = Boolean(intentId && intentId === currentIntent)
+        || (!intentId && row.payment?.milestoneIndex === index);
+      const entry = ledger.find((candidate) => intentId && candidate.paymentIntentId === intentId)
+        || ledger.find((candidate) => candidate.milestoneIndex === index);
+      const share = Number(isCurrent ? row.payment?.professionalPayout : entry?.professionalPayout);
+      if (Number.isFinite(share) && share > 0) {
+        payout += share;
+        counted += 1;
+        // Round 6 G follow-up: the payout as it stands after refunds. An
+        // earlier milestone loses the net of its own refund; the current
+        // checkout loses its refund net of the customer VAT (as on the
+        // self-bill), never more than its payout.
+        const refundedNet = isCurrent ? currentRefundNet(row.payment, share) : Number(milestone.refundedNetAmount) || 0;
+        currentPayout += Math.max(0, share - refundedNet);
+      }
+      const transferredAt = isCurrent ? row.payment?.transferredAt ?? milestone.payoutTransferredAt : milestone.payoutTransferredAt;
+      const time = transferredAt ? new Date(transferredAt).getTime() : NaN;
+      if (Number.isFinite(time) && time > latest) latest = time;
+    });
+    if (counted === 0) continue;
+    summaries.set(String(row._id), {
+      payout: Math.round((payout + Number.EPSILON) * 100) / 100,
+      currentPayout: Math.round((currentPayout + Number.EPSILON) * 100) / 100,
+      payoutDate: latest > 0 ? new Date(latest).toISOString() : null,
+    });
+  }
+  return summaries;
 };
