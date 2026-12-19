@@ -111,6 +111,40 @@ export const intakeBlockedInterval = (intake: any): { start: Date; end: Date } |
   return { start, end };
 };
 
+export type IntakeStatus = "requested" | "accepted" | "cancelled";
+
+/** The intake slot picked was taken meanwhile (or is no longer free): pick again. */
+export const INTAKE_SLOT_TAKEN_MESSAGE = "This intake time slot is no longer available. Please choose another time slot.";
+
+/** Intake status; intakes planned before the professional could respond read as "requested". */
+export const intakeStatusOf = (intake: any): IntakeStatus | null => {
+  if (!intake?.startDate) return null;
+  const status = intake.status;
+  return status === "accepted" || status === "cancelled" ? status : "requested";
+};
+
+/** Mongo clause for intakes that still hold the intake team's calendars. */
+export const LIVE_INTAKE_CLAUSE = { "intakeSchedule.status": { $ne: "cancelled" } } as const;
+
+/** True while the intake holds the intake team's calendars. */
+export const isIntakeLive = (booking: any): boolean => {
+  const status = intakeStatusOf(booking?.intakeSchedule);
+  return Boolean(status && status !== "cancelled")
+    && !(INTAKE_RELEASED_STATUSES as readonly string[]).includes(String(booking?.status));
+};
+
+/**
+ * Why the professional cannot answer the quotation request of an RFQ yet:
+ * the intake request is unanswered, or the accepted intake has not started.
+ */
+export const intakeQuotationBlock = (booking: any, now = new Date()): "intake_pending" | "intake_not_started" | null => {
+  if (String(booking?.status) !== "rfq" || !isIntakeLive(booking)) return null;
+  const status = intakeStatusOf(booking.intakeSchedule);
+  if (status === "requested") return "intake_pending";
+  if (status === "accepted" && new Date(booking.intakeSchedule.startDate).getTime() > now.getTime()) return "intake_not_started";
+  return null;
+};
+
 export const isPaidBookingStatus = (status: unknown): boolean =>
   (PAID_BOOKING_STATUSES as readonly string[]).includes(String(status));
 

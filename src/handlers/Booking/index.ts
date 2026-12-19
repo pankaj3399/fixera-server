@@ -11,7 +11,7 @@ import {
   validateProjectScheduleSelection,
   applyWorkingDayExecutionMode,
   isQuantityDerivedExecution,
-  planRenovationIntake,
+  resolveRenovationIntakeSelection,
 } from "../../utils/scheduleEngine";
 import { resolveAvailability } from "../../utils/availabilityHelpers";
 import { presignS3Url, uploadToS3, generateFileName } from "../../utils/s3Upload";
@@ -47,7 +47,7 @@ import {
   type BookingAdminAccess,
 } from '../../utils/bookingDetails/adminAccess';
 import { buildBookingCalendarKeys, IntakeSlotTakenError, reserveBookingCalendar, reserveIntakeCalendar } from '../../utils/support/bookingCalendar';
-import { formatIntakeWindow } from '../../utils/renovationPlanning';
+import { formatIntakeWindow, getRenovationIntakePlan, INTAKE_SLOT_TAKEN_MESSAGE, intakeQuotationBlock, isOfflineRenovationPlanning } from '../../utils/renovationPlanning';
 import { withAnonymizationWriteFence } from '../../utils/support/accountGuard';
 import {
   captureBookingSnapshotIfMissing,
@@ -919,10 +919,13 @@ export const createBooking = async (req: Request, res: Response, next: NextFunct
         }
       }
 
+      // Renovation with offline planning needs no execution team: the
+      // professional plans and blocks the execution by hand.
       if (
-        !Array.isArray(project.resources) ||
+        !isOfflineRenovationPlanning(project) &&
+        (!Array.isArray(project.resources) ||
         project.resources.length === 0 ||
-        normalizedProjectResourceIds.length === 0
+        normalizedProjectResourceIds.length === 0)
       ) {
         return res.status(400).json({
           success: false,
@@ -1070,16 +1073,30 @@ export const createBooking = async (req: Request, res: Response, next: NextFunct
         bookingData.selectedSubprojectIndex = subprojectIndex;
       }
 
-      // Renovation RFQ: block the intake team for the intake duration plus
-      // intake buffer as soon as the RFQ is submitted, at the earliest time
-      // the whole intake team is free. A failed plan never blocks the RFQ.
-      if (isRfqSubproject) {
-        try {
-          const intake = await planRenovationIntake(String(projectId), subprojectIndex);
-          if (intake) (bookingData as any).intakeSchedule = intake;
-        } catch (intakeError) {
-          console.error('Renovation intake planning failed:', safeErrorSummary(intakeError));
+      // Renovation RFQ (Notion "Renovation RFQ" 1b): the customer picks the
+      // intake slot in the wizard; it blocks the whole intake team for the
+      // intake duration plus intake buffer from submission on.
+      if (isRfqSubproject && getRenovationIntakePlan(project, subprojectIndex)) {
+        const intakeSlot = req.body?.intakeSlot;
+        const intakeDate = typeof intakeSlot?.date === 'string' ? intakeSlot.date : '';
+        const intakeTime = typeof intakeSlot?.startTime === 'string' ? intakeSlot.startTime : undefined;
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(intakeDate)) {
+          return res.status(400).json({
+            success: false,
+            code: 'INTAKE_SLOT_REQUIRED',
+            msg: "Please choose a time slot for the intake meeting.",
+          });
         }
+        const selection = await resolveRenovationIntakeSelection({
+          projectId: String(projectId),
+          subprojectIndex,
+          date: intakeDate,
+          startTime: intakeTime,
+        });
+        if (!selection.ok) {
+          return res.status(409).json({ success: false, code: 'INTAKE_SLOT_TAKEN', msg: INTAKE_SLOT_TAKEN_MESSAGE });
+        }
+        (bookingData as any).intakeSchedule = { ...selection.intake, status: 'requested' };
       }
 
       if (
@@ -1295,7 +1312,7 @@ export const createBooking = async (req: Request, res: Response, next: NextFunct
       scheduleTimeZone: (bookingData as any).scheduleTimeZone,
     };
     const needsCalendarLock = buildBookingCalendarKeys(calendarBooking).length > 0;
-    let intakeReplans = 0;
+    let intakeTaken = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         booking = await withAnonymizationWriteFence(
@@ -1308,7 +1325,7 @@ export const createBooking = async (req: Request, res: Response, next: NextFunct
             }
             if ((bookingData as any).intakeSchedule) {
               // Renovation RFQ: claim the intake slot in the same transaction,
-              // so two RFQs planned at once cannot both take it.
+              // so two RFQs that picked it at once cannot both take it.
               await reserveIntakeCalendar(bookingData._id!, (bookingData as any).intakeSchedule, session);
             }
             const [created] = await Booking.create(
@@ -1320,32 +1337,19 @@ export const createBooking = async (req: Request, res: Response, next: NextFunct
         );
         break;
       } catch (err: any) {
-        if (err instanceof IntakeSlotTakenError && intakeReplans < 3) {
-          // Another RFQ committed this intake slot first: plan again, now
-          // seeing that intake. Without a slot the RFQ is still created.
-          intakeReplans += 1;
-          attempt -= 1;
-          let replanned = null;
-          try {
-            replanned = await planRenovationIntake(String(projectId), (bookingData as any).selectedSubprojectIndex);
-          } catch (intakeError) {
-            console.error('Renovation intake re-planning failed:', safeErrorSummary(intakeError));
-          }
-          if (replanned) (bookingData as any).intakeSchedule = replanned;
-          else delete (bookingData as any).intakeSchedule;
-          continue;
-        }
         if (err instanceof IntakeSlotTakenError) {
-          console.error('Renovation intake slot kept colliding; RFQ created without an intake');
-          delete (bookingData as any).intakeSchedule;
-          attempt -= 1;
-          continue;
+          // Another RFQ committed this intake slot first: the customer picks again.
+          intakeTaken = true;
+          break;
         }
         if (err?.code === 11000 && (err.keyPattern?.bookingNumber || err.keyPattern?.quotationNumber) && attempt < 2) {
           continue;
         }
         throw err;
       }
+    }
+    if (intakeTaken) {
+      return res.status(409).json({ success: false, code: 'INTAKE_SLOT_TAKEN', msg: INTAKE_SLOT_TAKEN_MESSAGE });
     }
     // Invariant: the loop above always throws on failure, so booking is set here.
     if (!booking) throw new Error('Booking creation failed unexpectedly');
@@ -1362,12 +1366,13 @@ export const createBooking = async (req: Request, res: Response, next: NextFunct
     ]);
 
     // Notify the professional for RFQ requests only — checkout bookings notify after payment.
+    // A renovation RFQ with an intake starts as an intake request (Notion 1c).
     const notifyProfessionalId = populated.professional?._id?.toString();
     if (notifyProfessionalId && populated.status === "rfq") {
       await notify({
         userId: notifyProfessionalId,
         actorId: String(userId),
-        eventKey: 'professional.rfq_received',
+        eventKey: (populated as any).intakeSchedule?.startDate ? 'professional.renovation_intake_request' : 'professional.rfq_received',
         entityType: 'booking',
         entityId: populated._id.toString(),
         context: {
@@ -1814,7 +1819,8 @@ export const getBookingById = async (req: Request, res: Response, next: NextFunc
       .populate('professional', `${professionalFields} professionalLevel adminTags`)
       .populate(
         'project',
-        `title description pricing category service team timeMode priceModel rfqQuestions postBookingQuestions professionalId extraOptions termsConditions subprojects minResources minOverlapPercentage executionDuration${isAdmin ? ' resources' : ''}`
+        // renovationPlanning.mode: the quotation asks an offline-planned renovation for its start date.
+        `title description pricing category service team timeMode priceModel rfqQuestions postBookingQuestions professionalId extraOptions termsConditions subprojects minResources minOverlapPercentage executionDuration renovationPlanning.mode${isAdmin ? ' resources' : ''}`
       )
       .populate('assignedTeamMembers', 'name email');
 
@@ -2147,6 +2153,14 @@ export const submitQuote = async (req: Request, res: Response, next: NextFunctio
       return res.status(400).json({
         success: false,
         msg: "Quote can only be submitted for RFQ bookings"
+      });
+    }
+
+    // Renovation (Notion 1c): no quote before the intake is answered and started.
+    if (intakeQuotationBlock(booking)) {
+      return res.status(409).json({
+        success: false,
+        msg: "You can accept the quotation request once the intake meeting has started."
       });
     }
 

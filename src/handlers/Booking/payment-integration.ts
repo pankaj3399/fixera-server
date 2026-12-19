@@ -30,6 +30,7 @@ import {
   validateProjectScheduleSelection,
 } from '../../utils/scheduleEngine';
 import { getRenovationPlanningResources, isOfflineRenovationPlanning } from '../../utils/renovationPlanning';
+import { QUOTE_START_DATE_PASSED_MESSAGE, acceptedOrCurrentQuoteVersion, buildOfflineQuoteSchedule, quoteExecutionStartDate, toDayKey } from '../../utils/offlineQuoteSchedule';
 import { applyReschedulePlanReset } from '../../utils/applyReschedulePlanReset';
 import {
   addWarrantyDuration,
@@ -238,6 +239,7 @@ const applyScheduleFields = (booking: any, schedule: Record<string, any>) => {
   if (Array.isArray(schedule.assignedTeamMembers) && schedule.assignedTeamMembers.length > 0) {
     booking.assignedTeamMembers = schedule.assignedTeamMembers as any;
   }
+  if ('offlinePlanning' in schedule) booking.offlinePlanning = schedule.offlinePlanning || undefined;
 };
 
 
@@ -295,13 +297,25 @@ export const buildScheduleUpdatePayload = async ({
     // reservations like any other booking (FT3-19y). Only an RFQ without
     // quoted durations keeps the date-only fallback.
     // Renovation with offline planning: the professional plans in their own
-    // system and blocks resources by hand, so Fixtract plans no execution
-    // (date-only start, like an RFQ without quoted durations).
-    const quoteDurationOverride = isRfqSubproject && !isOfflineRenovationPlanning(projectDoc)
+    // system and blocks resources by hand. The start date gets the quoted
+    // execution and buffer in working time, shown without blocking anyone.
+    const offlinePlanning = isRfqSubproject && isOfflineRenovationPlanning(projectDoc);
+    const quoteDurationOverride = isRfqSubproject && !offlinePlanning
       ? getQuoteScheduleDurationOverride(booking)
       : undefined;
 
-    if (isRfqSubproject && !quoteDurationOverride) {
+    const offlineSchedule = offlinePlanning && getQuoteScheduleDurationOverride(booking)
+      ? await buildOfflineQuoteSchedule(booking, acceptedOrCurrentQuoteVersion(booking), toDayKey(scheduledStartDate))
+      : null;
+    if (offlineSchedule) {
+      if (!offlineSchedule.ok) {
+        return { success: false, status: 400, error: { code: offlineSchedule.code, message: offlineSchedule.message } };
+      }
+      Object.assign(scheduleData, offlineSchedule.fields);
+      if (Array.isArray(booking.assignedTeamMembers) && booking.assignedTeamMembers.length > 0) {
+        scheduleData.assignedTeamMembers = booking.assignedTeamMembers;
+      }
+    } else if (isRfqSubproject && !quoteDurationOverride) {
       const startDate = new Date(scheduledStartDate);
       if (isNaN(startDate.getTime()) || startDate < new Date()) {
         return {
@@ -612,6 +626,18 @@ export const respondToQuoteWithPayment = async (req: Request, res: Response) => 
       if (currentVersion) {
         acceptedFields.acceptedQuoteVersion = Number(currentVersion.version);
         acceptedFields.acceptedQuotationNumber = currentVersion.quotationNumber;
+      }
+      // Offline renovation planning: the quotation sets the start date.
+      const offlineStart = quoteExecutionStartDate(currentVersion);
+      if (offlineStart) {
+        const schedule = await buildOfflineQuoteSchedule(booking, currentVersion, offlineStart, now);
+        if (!schedule.ok) {
+          return res.status(400).json({
+            success: false,
+            error: { code: 'QUOTE_START_DATE_PASSED', message: QUOTE_START_DATE_PASSED_MESSAGE }
+          });
+        }
+        Object.assign(acceptedFields, schedule.fields);
       }
       const updatedBooking = await withAnonymizationWriteFence([userId], async (session) => Booking.findOneAndUpdate(
         { _id: booking._id, status: 'quoted', ...versionGuard },
@@ -1380,6 +1406,10 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
         booking.milestonePayments?.some((milestone) => milestone.status === 'paid')) {
       return res.status(409).json({ success: false, error: { code: 'PAYMENT_ALREADY_PROCESSED', message: 'Paid bookings must use the reschedule flow' } });
     }
+    // Offline renovation planning: the accepted quotation set the start date.
+    if (quoteExecutionStartDate(acceptedOrCurrentQuoteVersion(booking))) {
+      return res.status(409).json({ success: false, error: { code: 'START_DATE_SET_BY_QUOTE', message: 'The start date is set in the quotation and cannot be changed here' } });
+    }
     const expectedWrite = {
       status: booking.status,
       updatedAt: booking.updatedAt,
@@ -1461,7 +1491,9 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
       scheduledExecutionEndDate: scheduleUpdate.data.scheduledExecutionEndDate,
       scheduledBufferStartDate: scheduleUpdate.data.scheduledBufferStartDate,
       scheduledBufferEndDate: scheduleUpdate.data.scheduledBufferEndDate,
-      scheduleHoldExpiresAt: nextScheduleHoldExpiry(),
+      // An offline-planned schedule holds nothing, so it needs no lease.
+      scheduleHoldExpiresAt: scheduleUpdate.data.offlinePlanning ? undefined : nextScheduleHoldExpiry(),
+      offlinePlanning: Boolean(scheduleUpdate.data.offlinePlanning),
     };
     const proposedConflicts = await findBookingCalendarConflictsForSchedule({
       bookingId: booking._id,

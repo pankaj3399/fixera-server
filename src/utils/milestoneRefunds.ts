@@ -8,8 +8,10 @@ import Payment from '../models/payment';
  * PAID milestone, completed or not; Fixtract's fee and its VAT are never
  * refunded. Unpaid milestones are not refundable (they are simply not charged
  * once the booking ends). Each milestone is refunded on its own charge, so
- * a milestone is refundable only up to what is left of that charge, and a
- * milestone already paid out to the professional is not refundable.
+ * a milestone is refundable only up to what is left of that charge.
+ * Round 7 A: a milestone already paid out (a payout sent before the booking
+ * was completed) is refundable too; its refund reverses the same part of
+ * the payout (see refundEarlierMilestoneCharge).
  */
 
 const money = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
@@ -57,14 +59,13 @@ const isCurrentCheckout = (booking: any, milestone: any, index: number): boolean
 };
 
 /**
- * Paid earlier milestones, not paid out, whose charge has no recorded
- * Payment row (so they cannot be refunded yet).
+ * Paid earlier milestones whose charge has no recorded Payment row (so they
+ * cannot be refunded yet).
  */
 export const earlierMilestonesWithoutChargeRow = (booking: any, rows: any[]): number[] =>
   (Array.isArray(booking?.milestonePayments) ? booking.milestonePayments : [])
     .map((milestone: any, index: number) => {
       if (milestone?.status !== 'paid' || isCurrentCheckout(booking, milestone, index)) return -1;
-      if (milestone.payoutTransferId && !milestone.payoutReversedAt) return -1;
       const intentId = paidIntentOf(milestone);
       const row = rows.find((candidate) => intentId && candidate.stripePaymentIntentId === intentId)
         || rows.find((candidate) => Number(candidate.milestoneIndex) === index);
@@ -103,8 +104,6 @@ export const milestoneRefundCharges = (
       charges.push({ index, intentId: currentIntent, isCurrent: true, refundable: money(Math.max(0, left)), vatRate: currentRate });
       return;
     }
-    // Paid out already: the money is with the professional.
-    if (milestone.payoutTransferId && !milestone.payoutReversedAt) return;
     const row = rows?.find((candidate) => intentId && candidate.stripePaymentIntentId === intentId)
       || rows?.find((candidate) => Number(candidate.milestoneIndex) === index);
     const entry = ledger?.find((candidate) => intentId && candidate.paymentIntentId === intentId)

@@ -5,7 +5,7 @@ import SupportTicket from "../../models/supportTicket";
 import User from "../../models/user";
 import { SUPPORT_MEETING_DURATION_MINUTES } from "../../constants/support";
 import { meetingIntervalInTimeZone, resolveStoredCalendarTimeZone } from "./availability";
-import { INTAKE_RELEASED_STATUSES, intakeBlockedInterval } from "../renovationPlanning";
+import { INTAKE_RELEASED_STATUSES, LIVE_INTAKE_CLAUSE, intakeBlockedInterval } from "../renovationPlanning";
 
 export interface SharedCalendarInterval {
   start: number;
@@ -227,13 +227,14 @@ export async function loadSharedCalendarBusy(
   }
 
   // Renovation RFQ intakes block the intake team (intake + intake buffer)
-  // from the moment the RFQ is submitted until the RFQ is cancelled.
+  // from the moment the RFQ is submitted until the RFQ or the intake is cancelled.
   // Loaded lazily: the booking model pulls in the Stripe client at import time.
   const { default: Booking } = await import("../../models/booking");
   const intakeFilter: Record<string, unknown> = {
     "intakeSchedule.resources": { $in: variants },
     "intakeSchedule.startDate": { $ne: null },
     status: { $nin: [...INTAKE_RELEASED_STATUSES] },
+    ...LIVE_INTAKE_CLAUSE,
   };
   if (options.excludeBookingId && Types.ObjectId.isValid(options.excludeBookingId)) {
     intakeFilter._id = { $ne: new Types.ObjectId(options.excludeBookingId) };

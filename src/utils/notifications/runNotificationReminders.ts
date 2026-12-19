@@ -401,6 +401,8 @@ export async function runNotificationReminders(): Promise<ReminderJobCounts> {
         { 'notificationReminders.rfqPendingCount': { $exists: false } },
         { 'notificationReminders.rfqPendingCount': { $lt: 3 } },
       ],
+      // Renovation: an accepted intake still to come is not a pending answer.
+      $nor: [{ 'intakeSchedule.status': 'accepted', 'intakeSchedule.startDate': { $gt: now } }],
     }).select('_id professional notificationReminders createdAt').limit(200);
 
     for (const booking of bookings) {

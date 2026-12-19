@@ -4,6 +4,7 @@ import { Request, Response } from 'express';
 import User from '../../models/user';
 import CronJobLock from '../../models/cronJobLock';
 import { runNotificationReminders } from '../../utils/notifications/runNotificationReminders';
+import { runRenovationIntakeStartSweep } from '../../utils/renovationIntakeStart';
 import { expireStaleCheckoutSessions } from '../../utils/checkoutSession';
 import { releaseOrphanedRedemptionReservations } from '../../utils/pointsReservationSweep';
 import { retryStuckPeppolDispatches, sanitizePeppolRetryResultForResponse } from '../../utils/retryPeppolDispatches';
@@ -329,6 +330,24 @@ export const runPeppolRetryCron = async (req: Request, res: Response) => {
 };
 
 /**
+ * Renovation intakes that started: sends the professional's quotation
+ * request. For an external scheduler that runs more often than the daily
+ * cron. Secured via Authorization: Bearer ${CRON_SECRET}.
+ */
+export const runRenovationIntakeStartCron = async (req: Request, res: Response) => {
+  if (!isAuthorizedCron(req)) {
+    return res.status(401).json({ success: false, msg: "Unauthorized" });
+  }
+  try {
+    const result = await runRenovationIntakeStartSweep();
+    return res.json({ success: true, data: { checked: result.checked, notified: result.notified, errors: result.errors.length } });
+  } catch (error: unknown) {
+    console.error("[Cron] Renovation intake sweep failed:", error);
+    return res.status(500).json({ success: false, msg: OPERATIONAL_ERROR });
+  }
+};
+
+/**
  * Retries terminal-booking calendar releases recorded by the booking post-save
  * hook. Secured via Authorization: Bearer ${CRON_SECRET}.
  */
@@ -384,6 +403,17 @@ export const runNotificationRemindersCron = async (req: Request, res: Response) 
       error instanceof Error ? error.message : 'Marketing campaigns cron failed';
     console.error('[Cron] Piggybacked marketing campaigns failed:', error);
     marketing = { error: message };
+  }
+
+  // Renovation intakes that started: the professional's quotation request
+  // (backstop for the server's 5-minute sweep; best effort).
+  let renovationIntakes: { checked: number; notified: number; errors: number } | undefined;
+  try {
+    const swept = await runRenovationIntakeStartSweep();
+    renovationIntakes = { ...swept, errors: swept.errors.length };
+    if (swept.errors.length > 0) console.error('[Cron] Renovation intake sweep errors:', swept.errors);
+  } catch (error: unknown) {
+    console.error('[Cron] Renovation intake sweep failed:', error);
   }
 
   // FT2-4B: close unpaid wizard checkouts past their hold (best effort; an
@@ -442,6 +472,7 @@ export const runNotificationRemindersCron = async (req: Request, res: Response) 
       ...sanitizeReminderErrors(reminders),
       durationMs,
       ...(checkoutSessions ? { checkoutSessions } : {}),
+      ...(renovationIntakes ? { renovationIntakes } : {}),
       ...(pointsReservations ? { pointsReservations } : {}),
       ...(kpiMonthly ? { kpiMonthly: sanitizeKpiErrors(kpiMonthly) } : {}),
       ...(marketing ? { marketing: sanitizeMarketingResult(marketing) } : {}),

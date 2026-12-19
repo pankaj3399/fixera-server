@@ -61,6 +61,8 @@ export const retainPastScheduledWindow = (booking: any, now: Date = new Date()):
   // Dates lost to an expired schedule hold belong to another booking now;
   // nothing of that window was ever worked or held.
   if (booking.needsNewStartDate) return 0;
+  // A renovation planned offline never held its quoted window.
+  if (booking.offlinePlanning) return 0;
   const start = booking.scheduledStartDate ? new Date(booking.scheduledStartDate) : null;
   const rawEnd = booking.scheduledExecutionEndDate || booking.executionEndDate;
   const end = rawEnd ? new Date(rawEnd) : null;
@@ -185,6 +187,44 @@ const clearPayoutRetry = async (bookingId: string, extraUnset: Record<string, ''
   await Booking.updateOne({ _id: bookingId }, { $unset: {
     'payment.payoutRetryAt': '', 'payment.payoutRetryCount': '', ...extraUnset,
   } }).catch((error: any) => console.error(`Could not clear the payout retry for booking ${bookingId}:`, error?.message || error));
+};
+
+/**
+ * Round 7 B: a completion whose payout failed stays completed; the payout is
+ * owed until a transfer attempt succeeds (retried by retryPendingRefundInvoices).
+ */
+export const markCompletionPayoutDue = async (bookingId: string): Promise<void> => {
+  try {
+    const Booking = (await import('../models/booking')).default;
+    await Booking.updateOne({ _id: bookingId }, { $set: { 'payment.completionPayoutDue': true } });
+  } catch (error) {
+    console.error(`Could not mark the completion payout of booking ${bookingId} as due:`, error instanceof Error ? error.message : error);
+  }
+  await schedulePayoutRetry(bookingId);
+};
+
+export const payOutCompletedBooking = async (bookingId: string): Promise<void> => {
+  try {
+    const Booking = (await import('../models/booking')).default;
+    const booking: any = await Booking.findById(bookingId).select('status payment.completionPayoutDue').lean();
+    if (!booking?.payment?.completionPayoutDue) return;
+    // Only a completed booking is paid out here (a later refund or dispute takes over).
+    if (booking.status !== 'completed') {
+      await clearPayoutRetry(bookingId, { 'payment.completionPayoutDue': '' });
+      return;
+    }
+    const { captureAndTransferPayment } = await import('../handlers/Stripe/payment');
+    const result = await captureAndTransferPayment(bookingId);
+    if (!result.success) {
+      console.error(`Completion payout retry failed for booking ${bookingId}:`, result.error);
+      await schedulePayoutRetry(bookingId);
+      return;
+    }
+    await clearPayoutRetry(bookingId, { 'payment.completionPayoutDue': '' });
+  } catch (error) {
+    console.error(`Completion payout retry failed for booking ${bookingId}:`, error instanceof Error ? error.message : error);
+    await schedulePayoutRetry(bookingId);
+  }
 };
 
 export const payOutPartialRefundRemainder = async (bookingId: string): Promise<void> => {
@@ -345,6 +385,9 @@ export const retryPendingRefundInvoices = async (now = new Date()): Promise<void
   const endedMilestoneBookings = await Booking.find({ 'payment.milestonePayoutDue': true, ...due })
     .select('_id').sort({ 'payment.payoutRetryAt': 1, _id: 1 }).limit(200);
   for (const candidate of endedMilestoneBookings) await payOutEndedMilestoneBooking(String(candidate._id));
+  const completedPayouts = await Booking.find({ 'payment.completionPayoutDue': true, ...due })
+    .select('_id').sort({ 'payment.payoutRetryAt': 1, _id: 1 }).limit(200);
+  for (const candidate of completedPayouts) await payOutCompletedBooking(String(candidate._id));
   let after: unknown;
   while (true) {
     const due = await Booking.find({ 'payment.refundInvoiceRetryAt': { $lte: now },

@@ -1,4 +1,5 @@
 import express from 'express';
+import { cancelIntake, getBookingIntakeSlots, requestIntakeReschedule, respondToIntakeRequest, respondToIntakeReschedule } from "../../handlers/Booking/renovationIntake";
 import {
   createBooking,
   getMyBookings,
@@ -99,6 +100,12 @@ router.post('/:bookingId/checkout/abandon', abandonCheckout);
 router.post('/:bookingId/schedule', setBookingSchedule);
 router.post('/:bookingId/reschedule-request', requestBookingReschedule);
 router.post('/:bookingId/respond-reschedule', respondToBookingReschedule);
+// Renovation RFQ intake meeting
+router.get('/:bookingId/intake/slots', getBookingIntakeSlots);
+router.post('/:bookingId/intake/respond', respondToIntakeRequest);
+router.post('/:bookingId/intake/cancel', cancelIntake);
+router.post('/:bookingId/intake/reschedule', requestIntakeReschedule);
+router.post('/:bookingId/intake/reschedule/respond', respondToIntakeReschedule);
 router.post('/:bookingId/extend-execution', extendBookingExecution);
 router.put('/:bookingId/planning', updateBookingPlanning);
 

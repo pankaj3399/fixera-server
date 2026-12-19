@@ -54,6 +54,24 @@ export interface BookingCalendarSchedule {
   scheduleTimeZone?: string | null;
   /** Unpaid schedule hold lease end: the reservation rows expire with it. */
   scheduleHoldExpiresAt?: Date | null;
+  /** Offline renovation planning: the schedule is shown, never held. */
+  offlinePlanning?: boolean | null;
+}
+
+/**
+ * True when the booking's schedule blocks no calendar (renovation with
+ * offline planning). A candidate without the flag is looked up, so writers
+ * that rebuild a schedule from the request still honour it.
+ */
+export async function isOfflinePlannedBooking(
+  booking: Pick<BookingCalendarSchedule, "_id" | "offlinePlanning"> | null | undefined,
+): Promise<boolean> {
+  if (typeof booking?.offlinePlanning === "boolean") return booking.offlinePlanning;
+  const id = String(booking?._id ?? "");
+  if (!Types.ObjectId.isValid(id)) return false;
+  // Lazy: the booking model imports this module's reservation helpers.
+  const { default: Booking } = await import("../../models/booking");
+  return Boolean(await Booking.exists({ _id: new Types.ObjectId(id), offlinePlanning: true }));
 }
 
 export interface BookingCalendarOccupancy {
@@ -154,6 +172,7 @@ function plannedBookingDays(booking: BookingCalendarSchedule): Map<string, Date[
 export function bookingCalendarOccupancies(
   booking: BookingCalendarSchedule,
 ): BookingCalendarOccupancy[] {
+  if (booking.offlinePlanning) return [];
   const interval = bookingCalendarInterval(booking);
   if (!interval) return [];
   const members = bookingCalendarMemberIds(booking);
@@ -222,6 +241,7 @@ export async function reserveBookingCalendar(
   session?: ClientSession,
 ): Promise<void> {
   if (!Types.ObjectId.isValid(String(booking._id))) return;
+  if (await isOfflinePlannedBooking(booking)) return;
   const keys = buildBookingCalendarKeys(booking);
   if (keys.length === 0) return;
   const bookingId = new Types.ObjectId(String(booking._id));
@@ -441,6 +461,9 @@ export async function findBookingCalendarConflictsForSchedule(params: {
   bookingId?: Types.ObjectId | string;
   booking: BookingCalendarSchedule;
 }): Promise<BookingCalendarConflict[]> {
+  if (await isOfflinePlannedBooking({ _id: params.bookingId ?? params.booking._id, offlinePlanning: params.booking.offlinePlanning })) {
+    return [];
+  }
   const byUser = new Map<string, BookingCalendarOccupancy[]>();
   for (const occupancy of bookingCalendarOccupancies(params.booking)) {
     const current = byUser.get(occupancy.userId) || [];

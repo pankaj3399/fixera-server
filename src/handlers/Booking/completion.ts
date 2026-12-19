@@ -56,11 +56,14 @@ import { isUserFacingError, UserFacingError } from '../../utils/appErrors';
 import { bookingForViewer } from '../../utils/invoiceVisibility';
 import { isUploadOwnedByUser } from '../../utils/bookingDetails/attachments';
 import { withAnonymizationWriteFence } from '../../utils/support/accountGuard';
+import { markCompletionPayoutDue } from '../../utils/refundFinalization';
 
 const ADMIN_NOTIFICATIONS_EMAIL = process.env.ADMIN_NOTIFICATIONS_EMAIL || process.env.FROM_EMAIL || '';
 
 const PROFESSIONAL_COMPLETION_PENDING_STATUS: BookingStatus = 'professional_completed';
 const COMPLETED_BOOKING_STATUS: BookingStatus = 'completed';
+/** The card is charged at checkout (automatic capture): these hold the money. */
+const CAPTURED_PAYMENT_STATUSES = ['authorized', 'completed', 'captured', 'partially_refunded'];
 
 const roundToTwo = (value: number) => Math.round(value * 100) / 100;
 
@@ -970,7 +973,21 @@ export const customerConfirmCompletion = async (req: Request, res: Response) => 
     const refreshedBooking = await Booking.findById(completedBooking._id);
     const paymentStatus = refreshedBooking?.payment?.status ? String(refreshedBooking.payment.status) : '';
 
-    if (!transferResult.success) {
+    // Round 7 B (BK-2026-000164): the customer's money is captured and only
+    // the payout to the professional failed (e.g. an earlier milestone or the
+    // platform-funded part). The completion stands and the payout is retried
+    // in the background. Reverting it left the customer unable to confirm
+    // while every attempt failed the same way, and payouts already sent stayed
+    // with the professional on a booking that was not completed.
+    // A pending extra-cost refund keeps the recovery flow below.
+    const payoutOnlyFailure = !transferResult.success && !pendingRefund
+      && CAPTURED_PAYMENT_STATUSES.includes(paymentStatus);
+    if (payoutOnlyFailure) {
+      console.error(`Payout failed after the customer confirmed completion of booking ${completedBooking._id}; retried in the background:`, transferResult.error);
+      await markCompletionPayoutDue(completedBooking._id.toString());
+    }
+
+    if (!transferResult.success && !payoutOnlyFailure) {
       const transferFailed = getTransferStatus({
         transferStatus: refreshedBooking?.payment?.transferStatus,
         stripeTransferId: refreshedBooking?.payment?.stripeTransferId,
@@ -1187,6 +1204,7 @@ export const customerConfirmCompletion = async (req: Request, res: Response) => 
       data: {
         message: 'Booking completed successfully',
         booking: bookingForViewer(finalizedBooking, 'customer'),
+        ...(payoutOnlyFailure ? { payoutPending: true } : {}),
       }
     });
   } catch (error: any) {

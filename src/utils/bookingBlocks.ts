@@ -1,7 +1,7 @@
 import Booking from "../models/booking";
 import { Types } from "mongoose";
 import { toISOString } from "./dateUtils";
-import { INTAKE_RELEASED_STATUSES, PAID_BOOKING_STATUSES, intakeBlockedInterval } from "./renovationPlanning";
+import { INTAKE_RELEASED_STATUSES, LIVE_INTAKE_CLAUSE, PAID_BOOKING_STATUSES, intakeBlockedInterval, intakeStatusOf, isIntakeLive } from "./renovationPlanning";
 import { activeScheduleHoldClause } from "./scheduleHold";
 
 type BookingBlockedRange = {
@@ -19,6 +19,8 @@ type BookingBlockedRange = {
    * blocked, so the calendar must still render them.
    */
   retainedAfterRefund?: boolean;
+  /** Renovation intake ranges: "requested" until the professional accepts it. */
+  intakeStatus?: string;
   title?: string | null;
   customerName?: string;
   location?: {
@@ -307,6 +309,7 @@ const buildRenovationRanges = async (
     "intakeSchedule.resources": { $in: [userIdObjectId, userIdString] },
     "intakeSchedule.startDate": { $ne: null },
     status: { $nin: [...INTAKE_RELEASED_STATUSES] },
+    ...LIVE_INTAKE_CLAUSE,
   }];
   if (options.includePreparation) {
     clauses.push({
@@ -332,12 +335,12 @@ const buildRenovationRanges = async (
     };
     const intake = booking.intakeSchedule;
     const intakeInterval = intakeBlockedInterval(intake);
-    if (intakeInterval && isMember(intake?.resources)
-      && !(INTAKE_RELEASED_STATUSES as readonly string[]).includes(String(booking.status))) {
+    if (intakeInterval && isMember(intake?.resources) && isIntakeLive(booking)) {
       const intakeEnd = new Date(intake.endDate);
-      ranges.push({ ...base, startDate: intakeInterval.start.toISOString(), endDate: intakeEnd.toISOString(), reason: "intake" });
+      const intakeStatus = intakeStatusOf(intake) || undefined;
+      ranges.push({ ...base, startDate: intakeInterval.start.toISOString(), endDate: intakeEnd.toISOString(), reason: "intake", intakeStatus });
       if (intakeInterval.end > intakeEnd) {
-        ranges.push({ ...base, startDate: intakeEnd.toISOString(), endDate: intakeInterval.end.toISOString(), reason: "intake-buffer" });
+        ranges.push({ ...base, startDate: intakeEnd.toISOString(), endDate: intakeInterval.end.toISOString(), reason: "intake-buffer", intakeStatus });
       }
     }
     const preparation = booking.preparationSchedule;

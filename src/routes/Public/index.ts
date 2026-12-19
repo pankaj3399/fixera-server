@@ -5,6 +5,7 @@ import { getGoogleMapsConfig, validateAddress } from "../../handlers/User/google
 import { validateVAT } from "../../handlers/User/validateVat";
 import {
   getProjectAvailableSlots,
+  getProjectIntakeSlots,
   getPublishedProject,
   getProjectScheduleProposals,
   getProjectScheduleWindow,
@@ -45,6 +46,7 @@ import {
   runNotificationRemindersCron,
   runPeppolRetryCron,
   runSupportCalendarRetryCron,
+  runRenovationIntakeStartCron,
   runKpiMonthlyReportCron,
   runMarketingCampaignsCron,
 } from "../../handlers/Public/cron";
@@ -131,6 +133,10 @@ publicRouter
 publicRouter
   .route("/projects/:id/available-slots")
   .get(schedulingRateLimiter, getProjectAvailableSlots);
+// Renovation RFQ: intake slots of the whole intake team
+publicRouter
+  .route("/projects/:id/intake-slots")
+  .get(schedulingRateLimiter, getProjectIntakeSlots);
 
 // Referral code validation (public endpoint for signup)
 publicRouter.route("/referral/validate/:code").get(schedulingRateLimiter, validateReferralCodePublic);
@@ -213,6 +219,8 @@ publicRouter.route("/cron/notification-reminders").get(runNotificationRemindersC
 publicRouter.route("/cron/notification-reminders").post(runNotificationRemindersCron);
 publicRouter.route("/cron/peppol-retry").get(runPeppolRetryCron);
 publicRouter.route("/cron/peppol-retry").post(runPeppolRetryCron);
+publicRouter.route("/cron/renovation-intakes").get(runRenovationIntakeStartCron);
+publicRouter.route("/cron/renovation-intakes").post(runRenovationIntakeStartCron);
 publicRouter.route("/cron/support-calendar-retry").get(runSupportCalendarRetryCron);
 publicRouter.route("/cron/support-calendar-retry").post(runSupportCalendarRetryCron);
 publicRouter.route("/cron/kpi-monthly-report").get(runKpiMonthlyReportCron);

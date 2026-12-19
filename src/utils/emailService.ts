@@ -2700,6 +2700,47 @@ export const sendRefundCounterOfferEmail = async (params: {
   });
 };
 
+// Round 7: a refund of a paid-out milestone could not take its part of the
+// payout back from the professional → admin
+export const sendPayoutReversalFailedAdminEmail = async (params: {
+  bookingId: string;
+  bookingNumber?: string;
+  milestoneIndex: number;
+  milestoneTitle?: string;
+  amount: number;
+  currency: string;
+  reason: string;
+}): Promise<boolean> => {
+  const { bookingId, bookingNumber, milestoneIndex, milestoneTitle, amount, currency, reason } = params;
+  const adminEmail = ADMIN_EMAIL_FALLBACK();
+  if (!adminEmail) {
+    console.error('[payout_reversal_failed] ADMIN_NOTIFICATIONS_EMAIL/FROM_EMAIL not configured — admin will not be notified');
+    return false;
+  }
+  const milestoneLabel = `Milestone ${milestoneIndex + 1}${milestoneTitle ? ` (${escapeHtml(milestoneTitle)})` : ''}`;
+  const content = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+      ${getEmailHeader('Payout Reversal Failed')}
+      <div style="background: #f8f9fa; padding: 30px; border-radius: 0 0 10px 10px;">
+        <h2 style="color: #333; margin: 0 0 20px 0;">A refund could not take back the professional's payout</h2>
+        <p style="color: #666; line-height: 1.6;">
+          Booking <strong>${escapeHtml(bookingNumber || bookingId)}</strong>, ${milestoneLabel}: the customer was refunded,
+          but Stripe refused to reverse <strong>${formatCurrency(amount, currency)}</strong> of the payout already sent to the professional.
+          The platform balance covered that part.
+        </p>
+        <p style="color: #666; line-height: 1.6;">Stripe: ${escapeHtml(reason)}</p>
+        <p style="color: #666; line-height: 1.6;">Recover it from the professional (for example from a later payout), or retry the refund once their balance allows it. The payment oversight shows it on the milestone row.</p>
+        ${buildEmailButton(buildBookingLink(bookingId), 'View Booking', '#dc2626')}
+        ${getEmailFooter()}
+      </div>
+    </div>
+  `;
+  return sendEmail(adminEmail, 'Payout Reversal Failed - Fixtract Admin Review', content, {
+    template: 'payout_reversal_failed',
+    relatedBooking: bookingId,
+  });
+};
+
 // Refund negotiation escalated → admin (and customer notice)
 export const sendRefundEscalatedEmail = async (params: {
   bookingId: string;

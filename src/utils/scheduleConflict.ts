@@ -1,6 +1,6 @@
 import { Types } from "mongoose";
 import Booking from "../models/booking";
-import { bookingCalendarOccupancies, type BookingCalendarSchedule } from "./support/bookingCalendar";
+import { bookingCalendarOccupancies, isOfflinePlannedBooking, type BookingCalendarSchedule } from "./support/bookingCalendar";
 import { findSharedCalendarConflicts } from "./support/calendarBusy";
 
 export interface TeamConflict {
@@ -41,6 +41,8 @@ export const findTeamConflicts = async (
 
   const memberIdStrings: string[] = teamMemberIds.map((id) => toIdString(id)).filter(Boolean);
   if (memberIdStrings.length === 0) return [];
+  // A booking planned offline blocks nothing, so nothing conflicts with it.
+  if (await isOfflinePlannedBooking({ _id: excludeBookingId })) return [];
 
   const occupancies = bookingCalendarOccupancies({
     _id: excludeBookingId, assignedTeamMembers: memberIdStrings, resourcePlan,
@@ -54,8 +56,10 @@ export const findTeamConflicts = async (
   const conflicts = await Booking.find({
     _id: { $ne: new Types.ObjectId(excludeBookingId) },
     status: { $in: ACTIVE_STATUSES },
-    // Dates lost to an expired schedule hold no longer block anyone.
+    // Dates lost to an expired schedule hold no longer block anyone, nor
+    // does a renovation planned offline.
     needsNewStartDate: { $ne: true },
+    offlinePlanning: { $ne: true },
     scheduledStartDate: { $lt: windowEnd },
     $and: [
       {

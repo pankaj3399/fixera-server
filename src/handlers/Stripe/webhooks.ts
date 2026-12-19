@@ -1510,6 +1510,12 @@ async function handleTransferReversed(transfer: Stripe.Transfer, failureKind: 'r
     console.warn(`Payout top-up transfer ${transfer.id} ${failureKind} for booking ${transfer.metadata?.bookingId}`);
     return;
   }
+  // A partial reversal is a refund taking back its part of a payout (round 7
+  // A); the rest stays paid out, so the payout is not due again.
+  if (failureKind === 'reversed' && transfer.reversed === false) {
+    console.log(`Transfer ${transfer.id} partly reversed (${transfer.amount_reversed} of ${transfer.amount}); payout kept`);
+    return;
+  }
   const bookingId = transfer.metadata.bookingId;
   const sourceTransaction = typeof transfer.source_transaction === 'string' ? transfer.source_transaction : undefined;
   const booking = bookingId
@@ -1531,6 +1537,9 @@ async function handleTransferReversed(transfer: Stripe.Transfer, failureKind: 'r
     const index = Number(transfer.metadata.milestoneIndex);
     const milestone: any = Number.isInteger(index) ? booking.milestonePayments?.[index] : undefined;
     if (!milestone || milestone.payoutTransferId !== transfer.id || milestone.payoutReversedAt) return;
+    // Round 7 A: a refund took the whole payout back; nothing is due again.
+    if (milestone.payoutReversalKeys?.length
+      && (Number(milestone.payoutTransferReversedAmount) || 0) >= (Number(milestone.payoutTransferAmount) || 0)) return;
     const reversedAt = new Date();
     const updated = await Booking.updateOne(
       { _id: booking._id, [`milestonePayments.${index}.payoutTransferId`]: transfer.id, [`milestonePayments.${index}.payoutReversedAt`]: null },

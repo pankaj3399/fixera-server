@@ -1664,6 +1664,7 @@ export const buildBookingDetails = async (params: {
         && version.preparationDuration.unit
         ? { value: num(version.preparationDuration.value)!, unit: version.preparationDuration.unit }
         : null,
+      executionStartDate: str(version.executionStartDate),
       executionDuration: version.executionDuration
         && num(version.executionDuration.value) != null
         && version.executionDuration.unit
@@ -2152,6 +2153,7 @@ export const buildBookingDetails = async (params: {
       timeZone,
       timeZoneRecorded: Boolean(timeZone),
       reschedulePending: Boolean(booking.rescheduleRequest?.status === 'pending'),
+      offlinePlanning: booking.offlinePlanning === true,
     },
     location: {
       address: str(booking.location?.address),

@@ -98,6 +98,8 @@ export type BookingOverviewDto = {
     timeZone: string | null;
     timeZoneRecorded: boolean;
     reschedulePending: boolean;
+    /** Renovation planned offline: the quoted dates are shown, no calendar is blocked. */
+    offlinePlanning: boolean;
   };
   location: {
     address: string | null;
@@ -392,6 +394,8 @@ export type QuotationVersionDto = {
     status: 'pending' | 'invoiced' | 'paid' | 'overdue';
   }>;
   preparationDuration: { value: number; unit: 'hours' | 'days' } | null;
+  /** Offline renovation planning: execution start day (YYYY-MM-DD) set by the professional. */
+  executionStartDate: string | null;
   executionDuration: { value: number; unit: 'hours' | 'days' } | null;
   bufferDuration: { value: number; unit: 'hours' | 'days' } | null;
     /** VAT parameters recorded with this version (FT3-18b); null for older versions. */

@@ -1755,11 +1755,11 @@ const recordMilestonePayoutOnPaymentRow = async (booking: any, index: number, ch
   // A row a refund request partly refunded keeps that status (round 6 F).
   await Payment.updateOne(
     { booking: booking._id, milestoneIndex: index, stripeTransferId: { $ne: milestone.payoutTransferId }, status: { $nin: ['partially_refunded', 'refunded'] } },
-    { $set: { status: 'completed', ...transferFields } },
+    { $set: { status: 'completed', ...transferFields }, $unset: { transferFailureReason: '' } },
   );
   await Payment.updateOne(
     { booking: booking._id, milestoneIndex: index, stripeTransferId: { $ne: milestone.payoutTransferId }, status: { $in: ['partially_refunded', 'refunded'] } },
-    { $set: transferFields },
+    { $set: transferFields, $unset: { transferFailureReason: '' } },
   );
 };
 
@@ -1788,6 +1788,14 @@ const payEarlierMilestonePayouts = async (
       else gross = await transferEarlierMilestonePayout(booking, entry, gross, vat, destinationAccountId);
     } catch (milestoneError: any) {
       console.error(`[PAYOUT] Milestone ${entry.index} transfer failed for booking ${booking._id}:`, milestoneError?.message || milestoneError);
+      // Round 7 B: the payment oversight shows why this milestone is not paid out.
+      const providerReason = typeof milestoneError?.message === 'string' && milestoneError.message
+        ? ` Stripe: ${milestoneError.message.slice(0, 300)}` : '';
+      await Payment.updateOne(
+        { booking: booking._id, milestoneIndex: entry.index, stripeTransferId: { $in: [null, ''] } },
+        { $set: { transferStatus: 'failed', transferAttemptedAt: new Date(),
+          transferFailureReason: `Milestone payout failed.${providerReason} Retry the transfer after correcting the issue.` } },
+      ).catch(() => undefined);
       return {
         ok: false,
         error: {
@@ -2601,7 +2609,11 @@ export const refundEarlierMilestoneCharge = async (
   const key = `${opts.operationKey}-m${index}`;
   const recorded = (row.refunds || []).find((refund: any) => refund.operationKey === key
     && !['failed', 'canceled'].includes(String(refund.status)));
-  if (recorded) return { refundId: String(recorded.refundId || ''), amount: Number(recorded.amount) || 0 };
+  if (recorded) {
+    // A retry finishes a payout reversal the first attempt did not record.
+    await reverseEarlierMilestonePayout(String(booking._id), index, key, Number(recorded.netAmount) || 0, opts.reason);
+    return { refundId: String(recorded.refundId || ''), amount: Number(recorded.amount) || 0 };
+  }
 
   const currency = String(row.currency || booking.payment?.currency || 'EUR');
   let refund: Stripe.Refund | undefined;
@@ -2666,7 +2678,145 @@ export const refundEarlierMilestoneCharge = async (
       $push: { [`milestonePayments.${index}.refundOperationKeys`]: key },
     },
   );
+  await reverseEarlierMilestonePayout(String(booking._id), index, key, netAmount, opts.reason);
   return { refundId: refund.id, amount: refunded };
+};
+
+/**
+ * Round 7 A: an earlier milestone already paid out (a payout sent before the
+ * booking was completed) is refunded like any paid milestone; the same part
+ * of its payout comes back from the professional. The refunded net share is
+ * a fraction of the milestone's share, and that fraction of its transfer (and
+ * of its platform-funded top-up) is reversed, once per refund operation. The
+ * recorded payout gross and VAT are lowered by what was reversed, so a later
+ * payout of the booking does not deduct it again; a part that could not be
+ * reversed stays recorded (the later payout then deducts what the
+ * professional kept).
+ */
+const reverseEarlierMilestonePayout = async (
+  bookingId: string,
+  index: number,
+  key: string,
+  refundedNet: number,
+  reason?: string,
+): Promise<void> => {
+  const roundMoneyLocal = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
+  const booking: any = await Booking.findById(bookingId).lean();
+  const milestone: any = booking?.milestonePayments?.[index];
+  if (!milestone?.payoutTransferId || milestone.payoutReversedAt || !(refundedNet > 0)) return;
+  if ((milestone.payoutReversalKeys || []).includes(key)) return;
+  const row: any = await Payment.findOne({ booking: booking._id, milestoneIndex: index }).select('professionalPayout').lean();
+  const share = Number(row?.professionalPayout);
+  if (!(share > 0)) return;
+  const fraction = Math.min(1, refundedNet / share);
+  const planned = (total: number, reversedSoFar: number): number => {
+    const left = Math.max(0, total - reversedSoFar);
+    return Math.min(left, Math.max(1, Math.round(total * fraction)));
+  };
+  const failures: string[] = [];
+  let notReversed = 0;
+  const reverse = async (transferId: string, total: number, reversedSoFar: number, suffix: string): Promise<number> => {
+    const amount = planned(total, reversedSoFar);
+    if (!transferId || !(amount > 0)) return 0;
+    try {
+      await stripe.transfers.createReversal(transferId, {
+        amount,
+        metadata: { reason: clampRefundReason(reason) || '', bookingId, milestoneIndex: String(index), operationKey: key },
+      }, { idempotencyKey: `milestone-payout-reversal:${bookingId}:${index}:${key}${suffix}` });
+      return amount;
+    } catch (error: any) {
+      // Usually the professional's Stripe balance no longer holds the money.
+      console.error(`[REFUND] Booking ${bookingId} milestone ${index}: payout reversal of ${transferId} failed; the professional keeps that part:`, error?.message || error);
+      failures.push(typeof error?.message === 'string' && error.message ? error.message.slice(0, 300) : 'Stripe refused the transfer reversal');
+      notReversed += amount;
+      return 0;
+    }
+  };
+  // Each part (payout, platform top-up) is recorded once it is reversed, so
+  // a retry of the refund only tries the part that failed.
+  const doneKeys: string[] = milestone.payoutReversalKeys || [];
+  const mainKey = `${key}:main`;
+  const topUpKey = `${key}:top-up`;
+  const mainReversed = doneKeys.includes(mainKey) ? 0
+    : await reverse(String(milestone.payoutTransferId), Number(milestone.payoutTransferAmount) || 0,
+      Number(milestone.payoutTransferReversedAmount) || 0, '');
+  const topUpReversed = !milestone.payoutTopUpTransferId || doneKeys.includes(topUpKey) ? 0
+    : await reverse(String(milestone.payoutTopUpTransferId), Number(milestone.payoutTopUpAmount) || 0,
+      Number(milestone.payoutTopUpReversedAmount) || 0, ':top-up');
+  const newlyDone = [
+    ...(mainReversed > 0 ? [mainKey] : []),
+    ...(topUpReversed > 0 ? [topUpKey] : []),
+  ];
+
+  if (notReversed > 0) await recordPayoutReversalFailure(booking, index, key, notReversed, failures.join(' / '));
+
+  if (!mainReversed && !topUpReversed) return;
+  // The recorded gross and VAT describe what is still transferred: lower
+  // them by the part reversed now.
+  const transferredBefore = (Number(milestone.payoutTransferAmount) || 0) - (Number(milestone.payoutTransferReversedAmount) || 0)
+    + (Number(milestone.payoutTopUpAmount) || 0) - (Number(milestone.payoutTopUpReversedAmount) || 0);
+  const kept = transferredBefore > 0 ? Math.max(0, 1 - (mainReversed + topUpReversed) / transferredBefore) : 0;
+  const gross = Number(milestone.payoutGross);
+  const vat = Number(milestone.payoutVat);
+  const set: Record<string, any> = {};
+  if (Number.isFinite(gross)) set[`milestonePayments.${index}.payoutGross`] = roundMoneyLocal(gross * kept);
+  if (Number.isFinite(vat)) set[`milestonePayments.${index}.payoutVat`] = roundMoneyLocal(vat * kept);
+  const fullyReversed = notReversed === 0;
+  // A part still failing keeps the operation open (no `key`), so a retry of
+  // the refund tries only that part again.
+  await Booking.updateOne(
+    { _id: booking._id, [`milestonePayments.${index}.payoutReversalKeys`]: { $nin: [key, ...newlyDone] } },
+    {
+      ...(Object.keys(set).length ? { $set: set } : {}),
+      $inc: {
+        [`milestonePayments.${index}.payoutTransferReversedAmount`]: mainReversed,
+        [`milestonePayments.${index}.payoutTopUpReversedAmount`]: topUpReversed,
+      },
+      $push: { [`milestonePayments.${index}.payoutReversalKeys`]: { $each: [...newlyDone, ...(fullyReversed ? [key] : [])] } },
+    },
+  );
+  if (fullyReversed) {
+    await Booking.updateOne(
+      { _id: booking._id },
+      { $pull: { [`milestonePayments.${index}.payoutReversalFailures`]: { operationKey: key } } },
+    ).catch(() => undefined);
+  }
+};
+
+/**
+ * Round 7: a payout reversal Stripe refused is recorded on the milestone (the
+ * admin payment oversight shows it) and emailed to the admin once per refund
+ * operation, so the money the professional kept is never lost silently.
+ */
+const recordPayoutReversalFailure = async (
+  booking: any,
+  index: number,
+  key: string,
+  amountMinor: number,
+  reason: string,
+): Promise<void> => {
+  const currency = String(booking?.payment?.currency || 'EUR').toUpperCase();
+  try {
+    const recorded = await Booking.updateOne(
+      { _id: booking._id, [`milestonePayments.${index}.payoutReversalFailures.operationKey`]: { $ne: key } },
+      { $push: { [`milestonePayments.${index}.payoutReversalFailures`]: {
+        operationKey: key, amount: amountMinor, currency, reason: reason.slice(0, 500), failedAt: new Date(),
+      } } },
+    );
+    if (!recorded.modifiedCount) return;
+    const { sendPayoutReversalFailedAdminEmail } = await import('../../utils/emailService');
+    await sendPayoutReversalFailedAdminEmail({
+      bookingId: String(booking._id),
+      bookingNumber: booking.bookingNumber ? String(booking.bookingNumber) : undefined,
+      milestoneIndex: index,
+      milestoneTitle: booking.milestonePayments?.[index]?.title ? String(booking.milestonePayments[index].title) : undefined,
+      amount: amountMinor / 100,
+      currency,
+      reason,
+    });
+  } catch (error: any) {
+    console.error(`[REFUND] Booking ${booking?._id} milestone ${index}: could not record the failed payout reversal:`, error?.message || error);
+  }
 };
 
 const executeRefundLocked = async (

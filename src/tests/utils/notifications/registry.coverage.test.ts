@@ -75,6 +75,16 @@ const REQUIRED_EVENT_KEYS = [
   'professional.id_expiry_reminder',
   'professional.unread_chat',
   'professional.completion_auto_accepted',
+  'professional.renovation_intake_request',
+  'professional.renovation_quotation_request',
+  'professional.renovation_intake_cancelled',
+  'professional.renovation_intake_reschedule_requested',
+  'professional.renovation_intake_reschedule_answered',
+  'customer.renovation_intake_accepted',
+  'customer.renovation_intake_declined',
+  'customer.renovation_intake_cancelled',
+  'customer.renovation_intake_reschedule_requested',
+  'customer.renovation_intake_reschedule_answered',
 ] as const;
 
 describe('notification registry coverage', () => {

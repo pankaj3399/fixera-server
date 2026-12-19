@@ -68,6 +68,21 @@ export interface IQuotationMilestone {
   status: 'pending' | 'invoiced' | 'paid' | 'overdue';
 }
 
+export type IntakeStatus = 'requested' | 'accepted' | 'cancelled';
+
+export interface IIntakeRescheduleRequest {
+  status: 'pending' | 'accepted' | 'declined';
+  requestedBy: Types.ObjectId;
+  requestedByRole: 'customer' | 'professional';
+  requestedAt: Date;
+  reason?: string;
+  startDate: Date;
+  endDate: Date;
+  bufferEndDate?: Date;
+  respondedAt?: Date;
+  respondedBy?: Types.ObjectId;
+}
+
 export interface IBookingMilestone extends IQuotationMilestone {
   workStatus?: 'pending' | 'in_progress' | 'completed';
   stripePaymentIntentId?: string;
@@ -113,6 +128,21 @@ export interface IBookingMilestone extends IQuotationMilestone {
   payoutTopUpTransferId?: string;
   payoutTopUpAmount?: number;
   payoutTopUpCurrency?: string;
+  /**
+   * Round 7 A: minor units of the payout (and of its top-up) reversed by
+   * refunds of this milestone after it was paid out, and the refund
+   * operations already reversed.
+   */
+  payoutTransferReversedAmount?: number;
+  payoutTopUpReversedAmount?: number;
+  payoutReversalKeys?: string[];
+  /**
+   * Refunds whose payout reversal Stripe refused (e.g. the professional's
+   * balance was already paid out): the customer was refunded, the part named
+   * here (minor units) stayed with the professional. Shown in the admin
+   * payment oversight; cleared when a retry of that refund reverses it.
+   */
+  payoutReversalFailures?: Array<{ operationKey: string; amount: number; currency?: string; reason?: string; failedAt: Date }>;
   refundOperationKeys?: string[];
   stripeClientSecret?: string;
   startedAt?: Date;
@@ -186,7 +216,10 @@ export interface IQuoteVersion {
   totalAmount: number;
   currency: string;
   milestones?: IQuotationMilestone[];
-  preparationDuration: { value: number; unit: 'hours' | 'days' };
+  /** Absent on quotes with an execution start date (offline renovation planning). */
+  preparationDuration?: { value: number; unit: 'hours' | 'days' };
+  /** Offline renovation planning: execution start day (YYYY-MM-DD, professional's zone) set by the professional. */
+  executionStartDate?: string;
   executionDuration: { value: number; unit: 'hours' | 'days' };
   bufferDuration?: { value: number; unit: 'hours' | 'days' };
   validUntil: Date;
@@ -491,6 +524,8 @@ export interface IBooking extends Document {
      * its paid milestones are still owed to the professional.
      */
     milestonePayoutDue?: boolean;
+    /** Round 7 B: a completed booking whose payout failed; retried until it succeeds. */
+    completionPayoutDue?: boolean;
 
     // Financial breakdown
     stripeFeeAmount?: number;
@@ -667,6 +702,17 @@ export interface IBooking extends Document {
     resources: Types.ObjectId[];
     timeZone?: string;
     scheduledAt?: Date;
+    /** Absent on intakes planned before the professional could respond: read as "requested". */
+    status?: IntakeStatus;
+    acceptedAt?: Date;
+    cancelledAt?: Date;
+    cancelledBy?: Types.ObjectId;
+    /** declined: the professional went straight to a quotation; rejected: the RFQ was rejected. */
+    cancellationKind?: 'declined' | 'cancelled' | 'rejected';
+    cancellationReason?: string;
+    /** When the professional got the "quotation request" notification at the intake start. */
+    quotationRequestedAt?: Date;
+    rescheduleRequest?: IIntakeRescheduleRequest;
   };
   /**
    * Renovation (Fixtract-managed planning): the accepted quotation's
@@ -848,6 +894,12 @@ export interface IBooking extends Document {
    * new start date through the reschedule flow.
    */
   needsNewStartDate?: boolean;
+  /**
+   * Renovation with offline planning: the start date comes from the accepted
+   * quotation and the schedule is shown without blocking any calendar (the
+   * professional blocks resources by hand).
+   */
+  offlinePlanning?: boolean;
   /** A started partial-refund cancellation retains only its historical resource plan. */
   refundPreservesPastPlanning?: boolean;
   professionalCompletedAt?: Date;
@@ -954,6 +1006,10 @@ const PreparationScheduleSchema = new Schema({
   endDate: { type: Date, required: true },
   resources: [{ type: Schema.Types.ObjectId, ref: 'User' }],
 }, { _id: false });
+
+function quoteNeedsPreparation(this: { executionStartDate?: string }) {
+  return !this?.executionStartDate;
+}
 
 const BookingSchema = new Schema({
   // Core references
@@ -1166,10 +1222,13 @@ const BookingSchema = new Schema({
       order: { type: Number, required: true },
       status: { type: String, enum: ['pending', 'invoiced', 'paid', 'overdue'], default: 'pending' },
     }],
+    // A quote with an execution start date (offline renovation planning)
+    // has no preparation time.
     preparationDuration: {
-      value: { type: Number, required: true, min: 0 },
-      unit: { type: String, enum: ['hours', 'days'], required: true }
+      value: { type: Number, required: quoteNeedsPreparation, min: 0 },
+      unit: { type: String, enum: ['hours', 'days'], required: quoteNeedsPreparation }
     },
+    executionStartDate: { type: String, match: /^\d{4}-\d{2}-\d{2}$/ },
     executionDuration: {
       value: { type: Number, required: true, min: 0 },
       unit: { type: String, enum: ['hours', 'days'], required: true }
@@ -1249,6 +1308,20 @@ const BookingSchema = new Schema({
     payoutTopUpTransferId: { type: String },
     payoutTopUpAmount: { type: Number, min: 0 },
     payoutTopUpCurrency: { type: String },
+    payoutTransferReversedAmount: { type: Number, min: 0 },
+    payoutTopUpReversedAmount: { type: Number, min: 0 },
+    payoutReversalKeys: { type: [String], default: undefined },
+    payoutReversalFailures: {
+      type: [{
+        _id: false,
+        operationKey: { type: String, required: true },
+        amount: { type: Number, min: 0, required: true },
+        currency: { type: String },
+        reason: { type: String, maxlength: 500 },
+        failedAt: { type: Date, required: true },
+      }],
+      default: undefined,
+    },
     refundOperationKeys: { type: [String], default: undefined },
     stripeClientSecret: { type: String },
     startedAt: { type: Date },
@@ -1439,6 +1512,7 @@ const BookingSchema = new Schema({
     payoutRetryAt: { type: Date },
     payoutRetryCount: { type: Number, min: 0 },
     milestonePayoutDue: { type: Boolean },
+    completionPayoutDue: { type: Boolean },
 
     // Financial breakdown
     stripeFeeAmount: { type: Number },
@@ -1627,6 +1701,28 @@ const BookingSchema = new Schema({
       resources: [{ type: Schema.Types.ObjectId, ref: 'User' }],
       timeZone: { type: String, trim: true, maxlength: 64 },
       scheduledAt: { type: Date },
+      status: { type: String, enum: ['requested', 'accepted', 'cancelled'] },
+      acceptedAt: { type: Date },
+      cancelledAt: { type: Date },
+      cancelledBy: { type: Schema.Types.ObjectId, ref: 'User' },
+      cancellationKind: { type: String, enum: ['declined', 'cancelled', 'rejected'] },
+      cancellationReason: { type: String, trim: true, maxlength: 1000 },
+      quotationRequestedAt: { type: Date },
+      rescheduleRequest: {
+        type: new Schema({
+          status: { type: String, enum: ['pending', 'accepted', 'declined'], required: true },
+          requestedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+          requestedByRole: { type: String, enum: ['customer', 'professional'], required: true },
+          requestedAt: { type: Date, required: true },
+          reason: { type: String, trim: true, maxlength: 1000 },
+          startDate: { type: Date, required: true },
+          endDate: { type: Date, required: true },
+          bufferEndDate: { type: Date },
+          respondedAt: { type: Date },
+          respondedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+        }, { _id: false }),
+        default: undefined,
+      },
     }, { _id: false }),
     default: undefined,
   },
@@ -2009,6 +2105,7 @@ const BookingSchema = new Schema({
   calendarReleasePending: { type: Boolean, default: undefined },
   scheduleHoldExpiresAt: { type: Date, default: undefined },
   needsNewStartDate: { type: Boolean, default: undefined },
+  offlinePlanning: { type: Boolean, default: undefined },
   refundPreservesPastPlanning: { type: Boolean, default: undefined },
   notes: {
     type: String,
@@ -2044,6 +2141,11 @@ BookingSchema.index({ customer: 1, status: 1 });
 BookingSchema.index({ project: 1, status: 1 });
 BookingSchema.index({ project: 1, status: 1, scheduledStartDate: 1 });
 BookingSchema.index({ 'intakeSchedule.resources': 1, 'intakeSchedule.startDate': 1 }, { sparse: true });
+// Renovation intake start sweep (utils/renovationIntakeStart.ts)
+BookingSchema.index(
+  { status: 1, 'intakeSchedule.startDate': 1 },
+  { partialFilterExpression: { 'intakeSchedule.status': 'accepted' } },
+);
 BookingSchema.index({ 'preparationSchedule.resources': 1 }, { sparse: true });
 BookingSchema.index({ bookingType: 1, status: 1 });
 BookingSchema.index({ 'location.coordinates': '2dsphere' }); // Geospatial queries

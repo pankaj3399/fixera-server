@@ -30,6 +30,8 @@ import warrantyClaimRouter from './routes/WarrantyClaim';
 import favoritesRouter from './routes/Favorites';
 import supportRouter from './routes/Support';
 import tutorialVideosRouter from './routes/TutorialVideos';
+import { waitUntil } from '@vercel/functions';
+import { runRenovationIntakeStartSweep, sweepIntakeStartsOnRequest } from './utils/renovationIntakeStart';
 
 const app: Express = express();
 
@@ -78,6 +80,14 @@ app.get('/health', (req: Request, res: Response) => {
 // API routes
 // Uploaded profile pictures live in the private bucket: sign them in every
 // JSON response (FT4-4.2). The database keeps the stable object URL.
+// Renovation intakes that started: the professional's quotation request is
+// sent on the next API request (at most once a minute per instance), since
+// serverless keeps no timer running (see utils/renovationIntakeStart).
+app.use('/api', (_req: Request, _res: Response, next) => {
+  const sweep = sweepIntakeStartsOnRequest();
+  if (sweep) waitUntil(sweep);
+  next();
+});
 app.use('/api', signProfileImages);
 app.use('/api', commissionVisibility);
 app.use('/api/public', publicRouter);
@@ -115,6 +125,7 @@ app.use(errorHandler);
 // Traditional server: connect once at startup, then listen
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 4000;
 const STUCK_VERIFY_SWEEP_MS = 10 * 60 * 1000;
+const INTAKE_START_SWEEP_MS = 5 * 60 * 1000;
 
 connectDB()
   .then(async () => {
@@ -134,6 +145,13 @@ connectDB()
       });
     }, STUCK_VERIFY_SWEEP_MS);
     sweepTimer.unref();
+    // Renovation intakes: quotation request at the intake start.
+    const intakeStartTimer = setInterval(() => {
+      void runRenovationIntakeStartSweep().catch((error) => {
+        console.error('Renovation intake start sweep failed:', error);
+      });
+    }, INTAKE_START_SWEEP_MS);
+    intakeStartTimer.unref();
     app.listen(PORT, '0.0.0.0', () => {
       console.log(`🚀 Server running on port ${PORT}`);
     });

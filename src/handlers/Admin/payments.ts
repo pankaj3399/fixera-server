@@ -85,7 +85,7 @@ const MILESTONE_BOOKING_SELECT = [
   'milestonePayments.title', 'milestonePayments.amount', 'milestonePayments.paidAt',
   'milestonePayments.paidStripePaymentIntentId', 'milestonePayments.stripePaymentIntentId',
   'milestonePayments.payoutTransferId', 'milestonePayments.payoutReversedAt', 'milestonePayments.payoutVat',
-  'milestonePayments.payoutTransferredAt',
+  'milestonePayments.payoutTransferredAt', 'milestonePayments.payoutReversalFailures',
   'payment.milestoneIndex', 'payment.stripePaymentIntentId', 'payment.transferStatus', 'payment.professionalPayoutVat',
   'payment.currency', 'payment.netAmount', 'payment.vatAmount', 'payment.totalWithVat',
   'payment.platformCommission', 'payment.professionalPayout',
@@ -172,6 +172,16 @@ const withOversightFigures = <T extends Record<string, any>>(payment: T): T => {
     ...payment,
     ...(index != null && !payment.milestoneTitle
       ? { milestoneTitle: (booking as any)?.milestonePayments?.[index]?.title ?? null }
+      : {}),
+    // Round 7: refunds whose payout reversal Stripe refused (the professional kept that part).
+    ...(index != null && Array.isArray((booking as any)?.milestonePayments?.[index]?.payoutReversalFailures)
+      && (booking as any).milestonePayments[index].payoutReversalFailures.length
+      ? { payoutReversalFailures: (booking as any).milestonePayments[index].payoutReversalFailures.map((entry: any) => ({
+        amount: (Number(entry.amount) || 0) / 100,
+        currency: entry.currency,
+        reason: entry.reason,
+        failedAt: entry.failedAt,
+      })) }
       : {}),
     ...refunds,
     ...oversightVatFigures(payment, booking, refunds),

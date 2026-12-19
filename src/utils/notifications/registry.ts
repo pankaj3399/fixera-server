@@ -229,6 +229,16 @@ const EVENT_REQUIRES_COUNTERPARTY_PROVENANCE = new Set<string>([
   'customer.completion_requested',
   'customer.review_received',
   'professional.rfq_received',
+  'professional.renovation_intake_request',
+  'professional.renovation_quotation_request',
+  'professional.renovation_intake_cancelled',
+  'professional.renovation_intake_reschedule_requested',
+  'professional.renovation_intake_reschedule_answered',
+  'customer.renovation_intake_accepted',
+  'customer.renovation_intake_declined',
+  'customer.renovation_intake_cancelled',
+  'customer.renovation_intake_reschedule_requested',
+  'customer.renovation_intake_reschedule_answered',
   'professional.quote_rejected',
   'professional.quote_accepted',
   'professional.booking_created',
@@ -268,6 +278,91 @@ const EVENT_NAMED_SUBJECT_CONTEXT: Record<string, NamedSubjectContextField> = {
 export const eventNamedSubjectContextKey = (
   eventKey: string,
 ): NamedSubjectContextField | undefined => EVENT_NAMED_SUBJECT_CONTEXT[eventKey];
+
+/** Renovation intake events (Notion "Renovation RFQ" 1c); `name` is the other party. */
+const intakeTimeOf = (ctx: NotifyContext) =>
+  typeof ctx.intakeTime === 'string' && ctx.intakeTime ? ctx.intakeTime : undefined;
+
+const intakeEvent = (
+  eventKey: string,
+  audience: NotificationAudience,
+  build: (ctx: NotifyContext, name: string | undefined, intakeTime: string | undefined) => { title: string; body: string },
+): EventDef => def(
+  eventKey,
+  'booking_updates',
+  'email_always',
+  audience,
+  (ctx) => {
+    const counterparty = audience === 'customer' ? ctx.professionalName : ctx.customerName;
+    const name = typeof counterparty === 'string' && counterparty.trim() ? counterparty : undefined;
+    return { ...build(ctx, name, intakeTimeOf(ctx)), clickUrl: frontend(`/bookings/${ctx.bookingId || ''}`) };
+  },
+  'booking',
+);
+
+const RENOVATION_INTAKE_EVENTS: Record<string, EventDef> = {
+  'professional.renovation_intake_request': intakeEvent('professional.renovation_intake_request', 'professional', (_ctx, name, time) => ({
+    title: 'Renovation intake request',
+    body: name
+      ? time ? `${name} requested a renovation intake meeting: ${time}.` : `${name} sent you a renovation intake request.`
+      : time ? `You received a renovation intake request: ${time}.` : 'You received a renovation intake request.',
+  })),
+  'professional.renovation_quotation_request': intakeEvent('professional.renovation_quotation_request', 'professional', (_ctx, name) => ({
+    title: 'Quotation request',
+    body: name
+      ? `The intake meeting with ${name} has started. Accept or reject the quotation request.`
+      : 'Your intake meeting has started. Accept or reject the quotation request.',
+  })),
+  'customer.renovation_intake_accepted': intakeEvent('customer.renovation_intake_accepted', 'customer', (_ctx, name, time) => ({
+    title: 'Intake meeting confirmed',
+    body: name && time
+      ? `${name} accepted your intake meeting: ${time}.`
+      : 'Your intake meeting was accepted.',
+  })),
+  'customer.renovation_intake_declined': intakeEvent('customer.renovation_intake_declined', 'customer', (_ctx, name) => ({
+    title: 'Intake meeting declined',
+    body: name
+      ? `${name} declined the intake meeting and will send you a quotation directly.`
+      : 'The professional declined the intake meeting and will send you a quotation directly.',
+  })),
+};
+
+const intakeCancelled = (audience: 'customer' | 'professional') =>
+  intakeEvent(`${audience}.renovation_intake_cancelled`, audience, (_ctx, name, time) => ({
+    title: 'Intake meeting cancelled',
+    body: name && time
+      ? `${name} cancelled the intake meeting of ${time}.`
+      : 'The intake meeting was cancelled.',
+  }));
+
+const intakeRescheduleRequested = (audience: 'customer' | 'professional') =>
+  intakeEvent(`${audience}.renovation_intake_reschedule_requested`, audience, (_ctx, name, time) => ({
+    title: 'Intake reschedule requested',
+    body: name && time
+      ? `${name} asks to move the intake meeting to ${time}.`
+      : 'You were asked to move the intake meeting.',
+  }));
+
+const intakeRescheduleAnswered = (audience: 'customer' | 'professional') =>
+  intakeEvent(`${audience}.renovation_intake_reschedule_answered`, audience, (ctx, name, time) => (
+    ctx.rescheduleAction === 'accept'
+      ? {
+        title: 'Intake meeting moved',
+        body: name && time ? `${name} accepted the new intake time: ${time}.` : 'The intake meeting was moved.',
+      }
+      : {
+        title: 'Intake reschedule declined',
+        body: name && time
+          ? `${name} declined moving the intake meeting. It stays on ${time}.`
+          : 'Your request to move the intake meeting was declined.',
+      }
+  ));
+
+for (const audience of ['customer', 'professional'] as const) {
+  for (const event of [intakeCancelled(audience), intakeRescheduleRequested(audience), intakeRescheduleAnswered(audience)]) {
+    RENOVATION_INTAKE_EVENTS[event.eventKey] = event;
+  }
+}
 
 /** Registry of product notification events. Handlers must use keys from this map. */
 export const NOTIFICATION_REGISTRY: Record<string, EventDef> = {
@@ -1602,6 +1697,7 @@ export const NOTIFICATION_REGISTRY: Record<string, EventDef> = {
     }),
     'booking',
   ),
+  ...RENOVATION_INTAKE_EVENTS,
 };
 
 export function getEventDef(eventKey: string): EventDef | undefined {

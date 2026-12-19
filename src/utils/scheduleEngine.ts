@@ -1836,6 +1836,34 @@ const loadProjectAndProfessional = async (projectId: string) => {
   return { project, professional: professional || null };
 };
 
+/**
+ * Renovation intake as a schedule: the intake team attends together for the
+ * package's intake duration + intake buffer, after the intake lead time.
+ */
+const toIntakeProject = (project: any, resources: mongoose.Types.ObjectId[]) => ({
+  ...project,
+  resources: resources.map(String),
+  minResources: resources.length,
+  minOverlapPercentage: 100,
+});
+
+/**
+ * Project and professional to plan with. With `intake`, the project becomes
+ * its renovation intake (see toIntakeProject) and the intake durations
+ * replace the package's; null project when there is no intake to plan.
+ */
+const loadScheduleSubject = async (projectId: string, subprojectIndex?: number, intake?: boolean) => {
+  const loaded = await loadProjectAndProfessional(projectId);
+  if (!intake || !loaded.project) return { ...loaded, intakeOverride: undefined as DurationOverride | undefined };
+  const plan = getRenovationIntakePlan(loaded.project, subprojectIndex);
+  if (!plan) return { project: null, professional: loaded.professional, intakeOverride: undefined };
+  return {
+    project: toIntakeProject(loaded.project, plan.resources) as typeof loaded.project,
+    professional: loaded.professional,
+    intakeOverride: plan.durationOverride as DurationOverride,
+  };
+};
+
 export const getWorkingRangeUtc = (
   availability: Record<string, any>,
   zonedDate: Date,
@@ -3074,39 +3102,159 @@ export const buildProjectScheduleProposalsWithData = async (
   };
 };
 
+export type RenovationIntakeSlot = { startTime: string; startDate: string; endDate: string };
+
+export type RenovationIntakeSlots = {
+  mode: "hours" | "days";
+  timeZone: string;
+  /** Intake length without the buffer (hours mode: minutes, days mode: working days). */
+  duration: { value: number; unit: "hours" | "days" };
+  /** Bookable days in the range; hours mode lists the start times of each. */
+  days: Array<{ date: string; slots: RenovationIntakeSlot[] }>;
+};
+
+export const INTAKE_SLOT_RANGE_MAX_DAYS = 92;
+
 /**
- * Renovation RFQ intake: the earliest window in which the whole intake team is
- * free for the package's intake duration plus intake buffer. The engine plans
- * it like an execution without preparation, with the intake team as the
- * project's resources. Null when the project has no intake to plan.
+ * Renovation RFQ wizard (Notion "Renovation RFQ" 1b): the intake slots the
+ * customer may pick, for the whole intake team together, from `from` (a date
+ * in the professional's zone, default today) for `days` days. Uses the same
+ * blocked data and slot rules as validation, so a listed slot validates.
+ * Null when the project has no intake to plan.
  */
-export const planRenovationIntake = async (projectId: string, subprojectIndex?: number) => {
+export const listRenovationIntakeSlots = async ({
+  projectId,
+  subprojectIndex,
+  from,
+  days = 42,
+  excludeBookingId,
+}: {
+  projectId: string;
+  subprojectIndex?: number;
+  from?: string;
+  days?: number;
+  excludeBookingId?: string;
+}): Promise<RenovationIntakeSlots | null> => {
+  const { project, professional, intakeOverride } = await loadScheduleSubject(projectId, subprojectIndex, true);
+  if (!project || !professional || !intakeOverride) return null;
+  const availability = resolveAvailability(professional.companyAvailability);
+  const durations = resolveScheduleDurations(project, subprojectIndex, intakeOverride, 1, availability);
+  if (!durations || !durations.execution?.value) return null;
+  const timeZone = resolveEffectiveScheduleTimeZone(professional);
+  const { isHoliday } = buildHolidayChecker(professional, timeZone);
+  const prepEnd = calculatePrepEnd(durations.preparation, availability, timeZone, isHoliday);
+  const prepEndDay = startOfDayZoned(prepEnd);
+
+  const today = startOfDayZoned(toZonedTime(new Date(), timeZone));
+  let startDay = today;
+  if (from && /^\d{4}-\d{2}-\d{2}$/.test(from)) {
+    const [year, month, day] = from.split("-").map(Number);
+    const parsed = new Date(Date.UTC(year, month - 1, day));
+    if (!Number.isNaN(parsed.getTime()) && parsed > startDay) startDay = parsed;
+  }
+  const span = Math.min(INTAKE_SLOT_RANGE_MAX_DAYS, Math.max(1, Math.floor(days)));
+  const lastDay = addDaysZoned(startDay, span - 1);
+  const execution = durations.execution;
+  const result: RenovationIntakeSlots = { mode: execution.unit, timeZone, duration: { value: execution.value, unit: execution.unit }, days: [] };
+  if (lastDay < prepEndDay) return result;
+
+  if (execution.unit === "days") {
+    const unbookable = new Set(await getUnbookableStartDates({
+      projectId,
+      subprojectIndex,
+      from: fromZonedTime(startDay, timeZone),
+      to: fromZonedTime(lastDay, timeZone),
+      excludeBookingId,
+      intake: true,
+    }));
+    for (let cursor = startDay; cursor <= lastDay; cursor = addDaysZoned(cursor, 1)) {
+      const key = formatDateKey(cursor);
+      if (cursor < prepEndDay || !isWorkingDay(availability, cursor) || unbookable.has(key)) continue;
+      result.days.push({ date: key, slots: [] });
+    }
+    return result;
+  }
+
+  const orderedResourceIds = getOrderedResourceIds(project.resources);
+  const resourcePolicy = getResourcePolicy(project);
+  const { blockedDates, blockedRanges } = await buildBlockedData(project, professional, timeZone, undefined, excludeBookingId);
+  const perMemberBlocked = await buildPerMemberBlockedData(project, professional, timeZone, undefined, excludeBookingId);
+  const bufferBlocks = companyBufferBlocks(professional, timeZone);
+  const executionMs = execution.value * 60 * 60000;
+  for (let cursor = startDay; cursor <= lastDay; cursor = addDaysZoned(cursor, 1)) {
+    if (cursor < prepEndDay) continue;
+    const slots = getAvailableSlotsForDate(
+      cursor,
+      execution.value,
+      availability,
+      blockedDates,
+      blockedRanges,
+      timeZone,
+      prepEnd,
+      durations.buffer,
+      perMemberBlocked,
+      resourcePolicy,
+      orderedResourceIds,
+      bufferBlocks,
+    );
+    if (slots.length === 0) continue;
+    result.days.push({
+      date: formatDateKey(cursor),
+      slots: slots.map((slot) => {
+        const start = fromZonedTime(slot.startZoned, timeZone);
+        return {
+          startTime: slot.startTime,
+          startDate: start.toISOString(),
+          endDate: new Date(start.getTime() + executionMs).toISOString(),
+        };
+      }),
+    });
+  }
+  return result;
+};
+
+/**
+ * The intake window for a slot the customer (or a reschedule) picked: the
+ * date and start time in the professional's zone. Re-validated against the
+ * current calendars; `reason` when it is no longer free.
+ */
+export const resolveRenovationIntakeSelection = async ({
+  projectId,
+  subprojectIndex,
+  date,
+  startTime,
+  excludeBookingId,
+}: {
+  projectId: string;
+  subprojectIndex?: number;
+  date: string;
+  startTime?: string;
+  excludeBookingId?: string;
+}): Promise<
+  | { ok: true; intake: { startDate: Date; endDate: Date; bufferEndDate: Date; resources: mongoose.Types.ObjectId[]; timeZone: string; scheduledAt: Date } }
+  | { ok: false; reason: string }
+> => {
   const { project, professional } = await loadProjectAndProfessional(projectId);
-  if (!project || !professional) return null;
-  const plan = getRenovationIntakePlan(project, subprojectIndex);
-  if (!plan) return null;
-  const intakeProject = {
-    ...project,
-    resources: plan.resources.map(String),
-    // The intake team attends together.
-    minResources: plan.resources.length,
-    minOverlapPercentage: 100,
-  };
-  const proposals = await buildProjectScheduleProposalsWithData(
-    intakeProject,
-    professional,
-    subprojectIndex,
-    plan.durationOverride,
-  );
-  const proposal = proposals?.earliestProposal || proposals?.shortestThroughputProposal;
-  if (!proposal) return null;
+  const plan = project ? getRenovationIntakePlan(project, subprojectIndex) : null;
+  if (!project || !professional || !plan) return { ok: false, reason: "no_intake" };
+  const validation = await validateProjectScheduleSelection({
+    projectId, subprojectIndex, startDate: date, startTime, excludeBookingId, intake: true,
+  });
+  if (!validation.valid) return { ok: false, reason: validation.reason || "unavailable" };
+  const window = await buildProjectScheduleWindow({
+    projectId, subprojectIndex, startDate: date, startTime, excludeBookingId, intake: true,
+  });
+  if (!window?.scheduledStartDate || !window.scheduledExecutionEndDate) return { ok: false, reason: "unavailable" };
   return {
-    startDate: new Date(proposal.start),
-    endDate: new Date(proposal.executionEnd),
-    bufferEndDate: new Date(proposal.end),
-    resources: plan.resources,
-    timeZone: resolveEffectiveScheduleTimeZone(professional),
-    scheduledAt: new Date(),
+    ok: true,
+    intake: {
+      startDate: new Date(window.scheduledStartDate),
+      endDate: new Date(window.scheduledExecutionEndDate),
+      bufferEndDate: new Date(window.scheduledBufferEndDate || window.scheduledExecutionEndDate),
+      resources: plan.resources,
+      timeZone: resolveEffectiveScheduleTimeZone(professional),
+      scheduledAt: new Date(),
+    },
   };
 };
 
@@ -3125,6 +3273,91 @@ export const computePreparationWindow = async (projectId: string, preparation: D
   const startDate = new Date();
   const endDate = fromZonedTime(calculatePrepEnd(preparation, availability, timeZone, isHoliday), timeZone);
   return endDate > startDate ? { startDate, endDate } : null;
+};
+
+/**
+ * Renovation with offline planning (Notion "Renovation RFQ" 2b): the
+ * professional sets the execution start day in the quotation. The window
+ * starts that day and runs for the quoted execution, then the buffer, in the
+ * professional's working time (company closures skipped). No resource is
+ * looked at: the window is shown, never reserved or blocking.
+ * `startDate` is a YYYY-MM-DD day in the professional's zone. Day mode starts
+ * at the start of that day, hour mode at the start of its working hours.
+ */
+export const buildPredefinedExecutionWindow = async ({
+  professionalId,
+  startDate,
+  execution,
+  buffer,
+}: {
+  professionalId: unknown;
+  startDate: string;
+  execution: Duration;
+  buffer?: Duration | null;
+}) => {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(startDate || ""));
+  if (!match || !(execution?.value > 0)) return null;
+  const professionalKey = String((professionalId as any)?._id ?? professionalId ?? "");
+  if (!mongoose.isValidObjectId(professionalKey)) return null;
+  const professional: any = await User.findById(professionalKey)
+    .select("companyAvailability companyBlockedDates companyBlockedRanges businessInfo.timezone businessInfo.country")
+    .lean();
+  if (!professional) return null;
+  const availability = resolveAvailability(professional.companyAvailability);
+  const timeZone = resolveEffectiveScheduleTimeZone(professional);
+  const { blockedDates, blockedRanges } = companyBufferBlocks(professional, timeZone);
+  const day = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
+  if (formatDateKey(day) !== match[0]) return null;
+
+  let startZoned = day;
+  let executionEndZoned: Date;
+  let startTime: string | undefined;
+  if (execution.unit === "hours") {
+    const hours = getWorkingHoursForDate(availability, day);
+    const startMinutes = (hours.available ? hours.startMinutes : null)
+      ?? parseTimeToMinutes(DEFAULT_AVAILABILITY.monday.startTime)
+      ?? 480;
+    startZoned = buildZonedTime(day, startMinutes);
+    startTime = formatMinutesToTime(startMinutes);
+    executionEndZoned = addWorkingHours(startZoned, execution.value, availability, blockedDates, blockedRanges, timeZone);
+  } else {
+    const executionEndDay = advanceWorkingDays(
+      day,
+      Math.max(1, Math.ceil(execution.value)),
+      availability,
+      blockedDates,
+      blockedRanges,
+      timeZone,
+    );
+    const endMinutes = getWorkingHoursForDate(availability, executionEndDay).endMinutes
+      ?? parseTimeToMinutes(DEFAULT_AVAILABILITY.monday.endTime)
+      ?? 1020;
+    executionEndZoned = buildZonedTime(executionEndDay, endMinutes);
+  }
+
+  const bufferDuration = buffer && buffer.value > 0 ? buffer : null;
+  const bufferStartZoned = getBufferStartZoned(executionEndZoned, execution.unit, bufferDuration);
+  const bufferEndZoned = calculateBufferEnd(
+    executionEndZoned,
+    bufferDuration,
+    execution.unit,
+    availability,
+    blockedDates,
+    blockedRanges,
+    timeZone,
+  );
+  const executionEndUtc = fromZonedTime(executionEndZoned, timeZone);
+  const hasBuffer = Boolean(bufferStartZoned && bufferEndZoned > bufferStartZoned);
+  return {
+    scheduledStartDate: fromZonedTime(startZoned, timeZone),
+    scheduledExecutionEndDate: executionEndUtc,
+    scheduledBufferStartDate: hasBuffer ? fromZonedTime(bufferStartZoned!, timeZone) : executionEndUtc,
+    scheduledBufferEndDate: hasBuffer ? fromZonedTime(bufferEndZoned, timeZone) : executionEndUtc,
+    scheduledBufferUnit: bufferDuration?.unit,
+    scheduledStartTime: startTime,
+    scheduledEndTime: startTime ? formatMinutesToTime(executionEndZoned.getUTCHours() * 60 + executionEndZoned.getUTCMinutes()) : undefined,
+    timeZone,
+  };
 };
 
 /**
@@ -3170,14 +3403,15 @@ const assembleScheduleContext = async (
   subprojectIndex?: number,
   quantity = 1,
   durationOverride?: DurationOverride,
-  requestTimeZone?: unknown
+  requestTimeZone?: unknown,
+  intake?: boolean
 ): Promise<AssembleResult> => {
-  const { project, professional } = await loadProjectAndProfessional(projectId);
+  const { project, professional, intakeOverride } = await loadScheduleSubject(projectId, subprojectIndex, intake);
   if (!project) return { ok: false, reason: "Project not found" };
   if (!professional) return { ok: false, reason: "Professional not found" };
 
   const availability = resolveAvailability(professional.companyAvailability);
-  const durations = resolveScheduleDurations(project, subprojectIndex, durationOverride, quantity, availability);
+  const durations = resolveScheduleDurations(project, subprojectIndex, intakeOverride || durationOverride, quantity, availability);
   if (!durations || !durations.execution?.value) {
     return { ok: false, reason: "Missing execution duration" };
   }
@@ -3218,6 +3452,7 @@ export const validateProjectScheduleSelection = async ({
   quantity = 1,
   durationOverride,
   requestTimeZone,
+  intake,
 }: {
   projectId: string;
   subprojectIndex?: number;
@@ -3228,12 +3463,14 @@ export const validateProjectScheduleSelection = async ({
   quantity?: number;
   durationOverride?: DurationOverride;
   requestTimeZone?: unknown;
+  /** Validate the package's renovation intake instead of its execution. */
+  intake?: boolean;
 }) => {
   if (!startDate) {
     return { valid: true };
   }
 
-  const assembled = await assembleScheduleContext(projectId, subprojectIndex, quantity, durationOverride, requestTimeZone);
+  const assembled = await assembleScheduleContext(projectId, subprojectIndex, quantity, durationOverride, requestTimeZone, intake);
   if (!assembled.ok) {
     return { valid: false, reason: assembled.reason };
   }
@@ -3511,6 +3748,7 @@ export const buildProjectScheduleWindow = async ({
   quantity = 1,
   excludeBookingId,
   requestTimeZone,
+  intake,
 }: {
   projectId: string;
   subprojectIndex?: number;
@@ -3521,12 +3759,14 @@ export const buildProjectScheduleWindow = async ({
   quantity?: number;
   excludeBookingId?: string;
   requestTimeZone?: unknown;
+  /** Window of the package's renovation intake instead of its execution. */
+  intake?: boolean;
 }) => {
   if (!startDate) {
     return null;
   }
 
-  const { project, professional } = await loadProjectAndProfessional(projectId);
+  const { project, professional, intakeOverride } = await loadScheduleSubject(projectId, subprojectIndex, intake);
   if (!project || !professional) {
     return null;
   }
@@ -3534,7 +3774,7 @@ export const buildProjectScheduleWindow = async ({
   const availability = resolveAvailability(
     professional.companyAvailability
   );
-  const durations = resolveScheduleDurations(project, subprojectIndex, durationOverride, quantity, availability);
+  const durations = resolveScheduleDurations(project, subprojectIndex, intakeOverride || durationOverride, quantity, availability);
   if (!durations || !durations.execution?.value) {
     return null;
   }
@@ -3975,6 +4215,7 @@ export const getUnbookableStartDates = async ({
   quantity = 1,
   excludeBookingId,
   requestTimeZone,
+  intake,
 }: {
   projectId: string;
   from: Date;
@@ -3984,8 +4225,10 @@ export const getUnbookableStartDates = async ({
   excludeBookingId?: string;
   /** The caller's zone, used as /available-slots uses it (no stored zone). */
   requestTimeZone?: unknown;
+  /** Dates the package's renovation intake cannot start on. */
+  intake?: boolean;
 }): Promise<string[]> => {
-  const { project, professional } = await loadProjectAndProfessional(projectId);
+  const { project, professional, intakeOverride } = await loadScheduleSubject(projectId, subprojectIndex, intake);
   if (!project || !professional) {
     return [];
   }
@@ -3993,6 +4236,7 @@ export const getUnbookableStartDates = async ({
   let resolvedSubprojectIndex = subprojectIndex;
   const projectExecutionValue = (project as any).executionDuration?.value;
   if (
+    !intake &&
     typeof resolvedSubprojectIndex !== "number" &&
     (projectExecutionValue == null || projectExecutionValue <= 0) &&
     Array.isArray((project as any).subprojects)
@@ -4004,7 +4248,7 @@ export const getUnbookableStartDates = async ({
   }
 
   const availability = resolveAvailability(professional.companyAvailability);
-  const durations = resolveScheduleDurations(project, resolvedSubprojectIndex, undefined, quantity, availability);
+  const durations = resolveScheduleDurations(project, resolvedSubprojectIndex, intakeOverride, quantity, availability);
   if (!durations || !durations.execution?.value) {
     return [];
   }

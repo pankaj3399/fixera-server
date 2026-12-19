@@ -234,11 +234,12 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
 
   // ── 2 ──────────────────────────────────────────────────────────────────────
   it('2: a zero-cash cancellation whose booking write fails stays retryable, then commits whole', async () => {
-    // Voorschot paid, completed and already paid out (round 6 F: a paid
-    // milestone is refundable unless it was paid out), Phase 1 checkout open
-    // and unpaid: nothing is refundable in cash and the booking ends.
+    // Voorschot paid, completed, paid out and already refunded in full
+    // (round 7 A: a paid-out milestone is refundable, so only a used-up
+    // charge leaves nothing), Phase 1 checkout open and unpaid: nothing is
+    // refundable in cash and the booking ends.
     const id = await seed(
-      [{ status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_v0', payoutTransferId: 'tr_v0', payoutTransferredAt: new Date() },
+      [{ status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_v0', payoutTransferId: 'tr_v0', payoutTransferredAt: new Date(), refundedAmount: 605 },
         { workStatus: 'in_progress' }],
       { status: 'pending', milestoneIndex: 1, stripePaymentIntentId: 'pi_open' },
     );

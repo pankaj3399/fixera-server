@@ -79,7 +79,8 @@ function isDuplicateKey(error: unknown): boolean {
 
 /**
  * Rows that no longer hold the calendar, among the given keys:
- * - an RFQ intake (sourceType "intake") whose RFQ was cancelled or refunded.
+ * - an RFQ intake (sourceType "intake") whose RFQ was cancelled or refunded,
+ *   or whose intake was cancelled.
  *   The save hook and the RFQ reject handler release those; another writer
  *   ending an RFQ with a plain update would leave them behind;
  * - an unpaid schedule hold (utils/scheduleHold.ts) past its lease while the
@@ -100,22 +101,22 @@ export async function findStaleReservationIds(
   if (candidates.length === 0) return stale;
   // Lazy: the booking model imports this module for its release hook.
   const { default: Booking } = await import("../../models/booking");
-  const { INTAKE_RELEASED_STATUSES } = await import("../renovationPlanning");
+  const { isIntakeLive } = await import("../renovationPlanning");
   const { isUnpaidHoldStatus } = await import("../scheduleHold");
   const bookingIds = Array.from(new Set(candidates.map((row) => String(row.sourceId))))
     .filter((id) => Types.ObjectId.isValid(id));
   const bookingsQuery = Booking.find({ _id: { $in: bookingIds.map((id) => new Types.ObjectId(id)) } })
-    .select("_id status intakeSchedule.startDate")
+    .select("_id status intakeSchedule.startDate intakeSchedule.status")
     .lean();
   if (session) bookingsQuery.session(session);
   const bookings = new Map(
-    ((await bookingsQuery) as Array<{ _id: unknown; status?: string; intakeSchedule?: { startDate?: Date } }>)
+    ((await bookingsQuery) as Array<{ _id: unknown; status?: string; intakeSchedule?: { startDate?: Date; status?: string } }>)
       .map((booking) => [String(booking._id), booking]),
   );
   for (const row of candidates) {
     const booking = bookings.get(String(row.sourceId));
     const released = row.sourceType === "intake"
-      ? !booking || (INTAKE_RELEASED_STATUSES as readonly string[]).includes(String(booking.status)) || !booking.intakeSchedule?.startDate
+      ? !booking || !isIntakeLive(booking)
       : !booking || isUnpaidHoldStatus(booking.status);
     if (released) stale.add(String(row._id));
   }

@@ -29,6 +29,10 @@ import User from '../../models/user';
 import { notifyAsync } from './notify';
 import { isEligibleForAutoAccept } from './autoAcceptEligibility';
 import { reconcileExtraCostPayment } from '../../services/extraCostPayment';
+import { markCompletionPayoutDue } from '../refundFinalization';
+
+/** The card is charged at checkout (automatic capture): these hold the money. */
+const CAPTURED_PAYMENT_STATUSES = ['authorized', 'completed', 'captured', 'partially_refunded'];
 
 const PROFESSIONAL_COMPLETION_PENDING_STATUS: BookingStatus = 'professional_completed';
 const COMPLETED_BOOKING_STATUS: BookingStatus = 'completed';
@@ -293,7 +297,18 @@ export async function finalizeBookingCompletion(args: {
     ? String(refreshedBooking.payment.status)
     : '';
 
-  if (!transferResult.success) {
+  // Round 7 B, as the customer's confirm (completion.ts): with the money
+  // captured and only the payout failing, the completion stands and the
+  // payout is retried in the background. A pending extra-cost refund keeps
+  // the recovery flow below.
+  const payoutOnlyFailure = !transferResult.success && !pendingRefund
+    && CAPTURED_PAYMENT_STATUSES.includes(paymentStatus);
+  if (payoutOnlyFailure) {
+    console.error(`Payout failed after the automatic completion of booking ${completedBooking._id}; retried in the background:`, transferResult.error);
+    await markCompletionPayoutDue(completedBooking._id.toString());
+  }
+
+  if (!transferResult.success && !payoutOnlyFailure) {
     // captureAndTransferPayment persists payout failures on both records:
     // booking.payment.transferStatus first, then the Payment document. A
     // stale or failed Payment upsert must not hide a failed payout, so treat

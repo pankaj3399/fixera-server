@@ -13,6 +13,7 @@ import {
   DAY_KEYS,
   fromZonedTime,
   getProjectAvailableSlotsForDate,
+  listRenovationIntakeSlots,
   resolveEffectiveScheduleTimeZone,
   resolveProjectScheduleQuantity,
   getResourcePolicy,
@@ -54,7 +55,7 @@ import {
 import { contentLocaleOf, loadContentTranslations } from "../../utils/contentTranslation/localize";
 import { collectProjectTexts, collectVatQuestionTexts } from "../../utils/contentTranslation/texts";
 import { requestProjectContentTranslation } from "../../utils/contentTranslation/sources";
-import { isRenovationProject } from "../../utils/renovationPlanning";
+import { isOfflineRenovationPlanning, isRenovationProject } from "../../utils/renovationPlanning";
 import { activeScheduleHoldClause } from "../../utils/scheduleHold";
 // import { seedServiceCategories } from '../../scripts/seedProject';
 
@@ -1874,6 +1875,42 @@ export const getProjectAvailableSlots = async (req: Request, res: Response) => {
 };
 
 /**
+ * Renovation RFQ wizard (Notion "Renovation RFQ" 1b): the intake slots of a
+ * package, free for the whole intake team. `hasIntake: false` when the
+ * package needs no intake (not a renovation, or no intake team/duration).
+ */
+export const getProjectIntakeSlots = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (!isProjectIdParam(id)) {
+      return res.status(404).json({ success: false, error: "Project not found" });
+    }
+    const project = await Project.findOne({ _id: id, status: "published" }).select("subprojects");
+    if (!project) {
+      return res.status(404).json({ success: false, error: "Project not found" });
+    }
+    const subprojects = Array.isArray(project.subprojects) ? project.subprojects : [];
+    const subprojectIndexResult = parseSubprojectIndex(req.query.subprojectIndex as string | undefined, subprojects.length);
+    if (!subprojectIndexResult.valid) {
+      return res.status(400).json({ success: false, error: subprojectIndexResult.error });
+    }
+    const from = typeof req.query.from === "string" ? req.query.from : undefined;
+    const days = Number(req.query.days);
+    const result = await listRenovationIntakeSlots({
+      projectId: id,
+      subprojectIndex: subprojectIndexResult.index,
+      from,
+      days: Number.isFinite(days) && days > 0 ? days : undefined,
+    });
+    if (!result) return res.json({ success: true, hasIntake: false });
+    return res.json({ success: true, hasIntake: true, ...result });
+  } catch (error) {
+    console.error("Error fetching intake slots:", error);
+    return res.status(500).json({ success: false, error: "Failed to fetch slots" });
+  }
+};
+
+/**
  * Get the schedule window (including completion date) for a specific start date.
  * This uses the same backend logic as booking creation to ensure consistency.
  */
@@ -2095,7 +2132,9 @@ export const submitProject = async (req: Request, res: Response) => {
       });
     }
 
-    if (!project.resources || project.resources.length === 0) {
+    // Renovation planned offline needs no execution team (Notion "Renovation
+    // RFQ" 2a): the professional plans and blocks the execution by hand.
+    if ((!project.resources || project.resources.length === 0) && !isOfflineRenovationPlanning(project)) {
       qualityChecks.push({
         category: "resources",
         status: "failed" as const,
