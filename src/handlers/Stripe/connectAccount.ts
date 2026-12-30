@@ -8,19 +8,7 @@ import { stripe, STRIPE_CONFIG } from '../../services/stripe';
 import User from '../../models/user';
 import { StripeAccountStatusResponse } from '../../Types/stripe';
 import { mapStripeAccountStatus } from '../../utils/stripeAccountStatus';
-
-// Map country names to ISO 3166-1 alpha-2 codes for Stripe
-const COUNTRY_NAME_TO_CODE: Record<string, string> = {
-  'austria': 'AT', 'belgium': 'BE', 'bulgaria': 'BG', 'croatia': 'HR',
-  'cyprus': 'CY', 'czech republic': 'CZ', 'denmark': 'DK', 'estonia': 'EE',
-  'finland': 'FI', 'france': 'FR', 'germany': 'DE', 'greece': 'GR',
-  'hungary': 'HU', 'ireland': 'IE', 'italy': 'IT', 'latvia': 'LV',
-  'lithuania': 'LT', 'luxembourg': 'LU', 'malta': 'MT', 'netherlands': 'NL',
-  'poland': 'PL', 'portugal': 'PT', 'romania': 'RO', 'slovakia': 'SK',
-  'slovenia': 'SI', 'spain': 'ES', 'sweden': 'SE',
-  'united kingdom': 'GB', 'united states': 'US', 'canada': 'CA', 'australia': 'AU',
-  'switzerland': 'CH', 'norway': 'NO',
-};
+import { parseVatCountryCode } from '../../utils/vatCountries';
 
 const DEFAULT_ONBOARDING_THROTTLE_MS = 60_000;
 const parsedOnboardingThrottleMs = Number.parseInt(
@@ -34,7 +22,8 @@ const ONBOARDING_THROTTLE_MS =
 
 /**
  * Convert a country value to a 2-letter ISO code.
- * Accepts either a name ("Belgium") or already a code ("BE").
+ * Accepts a code ("BE") or a name in any site language ("Belgium", "België"):
+ * address suggestions fill the profile with localized names.
  */
 function toCountryCode(value: string | undefined): string | null {
   if (!value) {
@@ -45,8 +34,7 @@ function toCountryCode(value: string | undefined): string | null {
   const trimmed = value.trim();
   // Already a 2-letter code
   if (/^[A-Z]{2}$/i.test(trimmed)) return trimmed.toUpperCase();
-  // Look up by name
-  const mapped = COUNTRY_NAME_TO_CODE[trimmed.toLowerCase()];
+  const mapped = parseVatCountryCode(trimmed);
   if (!mapped) {
     console.warn(
       `[STRIPE CONNECT] Unknown country value "${value}", refusing to default silently`
