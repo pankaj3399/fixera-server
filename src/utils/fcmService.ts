@@ -104,6 +104,9 @@ export interface SendPushOptions {
   skipPrefCheck?: boolean;
 }
 
+/** 'failed': the user has a device, and none of them got it. */
+export type PushOutcome = 'sent' | 'not_eligible' | 'failed';
+
 /**
  * Send a push notification to a single user.
  * Respects user notification preferences (unless skipPrefCheck) and silently removes stale tokens.
@@ -112,16 +115,16 @@ export async function sendPushToUser(
   userId: string,
   payload: PushPayload,
   options?: SendPushOptions,
-): Promise<void> {
+): Promise<PushOutcome> {
   const user = await User.findById(userId).select('+fcmTokens notificationPreferences');
   const tokens = getTokensForCurrentDeployment(user?.fcmTokens);
-  if (!tokens.length) return;
+  if (!tokens.length) return 'not_eligible';
 
   if (!options?.skipPrefCheck && isPushDisabled(user!.notificationPreferences, payload.type)) {
-    return;
+    return 'not_eligible';
   }
 
-  await _dispatchTokens(tokens, payload, userId);
+  return _dispatchTokens(tokens, payload, userId);
 }
 
 /**
@@ -198,17 +201,19 @@ async function _dispatchTokens(
   tokens: string[],
   payload: PushPayload,
   userId: string,
-): Promise<void> {
+): Promise<PushOutcome> {
   let app: App;
   try {
     app = getFirebaseApp();
   } catch (err) {
-    if (isFcmNotConfiguredError(err)) return;
+    if (isFcmNotConfiguredError(err)) return 'not_eligible';
     throw err;
   }
 
   const messaging = getMessaging(app);
   const staleTokens: string[] = [];
+  let sent = false;
+  let failed = false;
 
   for (const chunk of chunkArray(tokens, 500)) {
     try {
@@ -217,11 +222,17 @@ async function _dispatchTokens(
       );
 
       response.responses.forEach((resp, idx) => {
-        if (!resp.success && STALE_TOKEN_CODES.has(resp.error?.code ?? '')) {
+        if (resp.success) {
+          sent = true;
+        } else if (STALE_TOKEN_CODES.has(resp.error?.code ?? '')) {
           staleTokens.push(chunk[idx]);
+        } else {
+          failed = true;
+          console.error('FCM refused a push:', resp.error?.code);
         }
       });
     } catch (err) {
+      failed = true;
       console.error('FCM dispatch error:', err);
     }
   }
@@ -231,6 +242,8 @@ async function _dispatchTokens(
       $pull: { fcmTokens: { token: { $in: staleTokens } } },
     });
   }
+  if (sent) return 'sent';
+  return failed ? 'failed' : 'not_eligible';
 }
 
 async function _dispatchMulticast(

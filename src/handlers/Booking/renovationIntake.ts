@@ -410,7 +410,7 @@ export const respondToIntakeReschedule = async (req: Request, res: Response) => 
               "intakeSchedule.rescheduleRequest.respondedAt": now,
               "intakeSchedule.rescheduleRequest.respondedBy": responder,
             },
-            $unset: { "intakeSchedule.quotationRequestedAt": 1 },
+            $unset: { "intakeSchedule.quotationRequestedAt": 1, "intakeSchedule.quotationRetryAt": 1 },
           },
           { new: true, ...(session ? { session } : {}) },
         );

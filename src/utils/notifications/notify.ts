@@ -25,6 +25,14 @@ export interface NotifyDeliveryOptions {
   sendEmail?: boolean;
   /** Propagate persistence/channel failures to retryable producers (for example Stripe webhooks). */
   strict?: boolean;
+  /** Asked in the transaction that stores the inbox row: nothing is stored or sent when it is no longer true. */
+  onlyIf?: (session?: mongoose.ClientSession) => Promise<boolean>;
+  /**
+   * Deliver this inbox row, stored by an earlier call, for a caller that calls
+   * again until both outcomes are final. So a refused push stays open, and an
+   * email or push that went out is not failed by a database error after it.
+   */
+  storedId?: string;
 }
 
 export interface NotifyArgs {
@@ -43,14 +51,15 @@ export interface NotifyArgs {
   idempotencyKey?: string;
 }
 
-export type EmailDeliveryOutcome = 'sent' | 'not_eligible' | 'failed' | 'in_progress';
+export type DeliveryOutcome = 'sent' | 'not_eligible' | 'failed' | 'in_progress';
 
 export interface NotifyResult {
   notificationId: string | null;
   emailSent: boolean;
   pushSent: boolean;
-  emailOutcome?: EmailDeliveryOutcome;
-  skipped?: 'unknown_event' | 'user_not_found' | 'missing_provenance';
+  emailOutcome?: DeliveryOutcome;
+  pushOutcome?: DeliveryOutcome;
+  skipped?: 'unknown_event' | 'user_not_found' | 'missing_provenance' | 'not_wanted';
 }
 
 const DELIVERY_CLAIM_LEASE_MS = 5 * 60 * 1000;
@@ -216,9 +225,10 @@ export async function notify(args: NotifyArgs): Promise<NotifyResult> {
     (value): value is mongoose.Types.ObjectId => Boolean(value),
   );
 
-  let notificationId: string | null = null;
+  const storedId = args.delivery?.storedId;
+  let notificationId: string | null = storedId ?? null;
   let deliveryError: unknown;
-  if (persistInbox) {
+  if (persistInbox && !storedId) {
     try {
       const notificationData = {
         userId: user._id,
@@ -239,15 +249,17 @@ export async function notify(args: NotifyArgs): Promise<NotifyResult> {
         meta: args.meta,
         ...(args.idempotencyKey ? { deliveryKey: args.idempotencyKey } : {}),
       };
-      const doc = await withAnonymizationWriteFence(fenceIds, async (session) => (
-        args.idempotencyKey
+      const doc = await withAnonymizationWriteFence(fenceIds, async (session) => {
+        if (args.delivery?.onlyIf && !(await args.delivery.onlyIf(session))) return null;
+        return args.idempotencyKey
           ? Notification.findOneAndUpdate(
               { deliveryKey: args.idempotencyKey },
               { $setOnInsert: notificationData },
               { upsert: true, new: true, session },
             )
-          : Notification.create([notificationData], { session }).then(([created]) => created)
-      ));
+          : Notification.create([notificationData], { session }).then(([created]) => created);
+      });
+      if (!doc) return { notificationId: null, emailSent: false, pushSent: false, skipped: 'not_wanted' };
       notificationId = doc._id.toString();
     } catch (err) {
       if (err instanceof UserFacingError) {
@@ -283,7 +295,14 @@ export async function notify(args: NotifyArgs): Promise<NotifyResult> {
   const sendPush = args.delivery?.sendPush ?? channels.sendPush;
   let emailSent = false;
   let pushSent = false;
-  let emailOutcome: EmailDeliveryOutcome | undefined;
+  let emailOutcome: DeliveryOutcome | undefined;
+  let pushOutcome: DeliveryOutcome | undefined;
+  const recordDelivery = async (channel: DeliveryChannel, token: string, sent: boolean) => {
+    const record = () => finishDelivery(notificationId!, channel, token, sent);
+    if (!storedId) return record();
+    // Not recorded: the claim keeps others from sending until its lease ends.
+    await record().catch(record).catch((err) => console.error(`[notify] ${channel} result not recorded for ${args.eventKey}:`, err));
+  };
 
   if (sendEmail && built.sendEmail && user.email) {
     let emailClaim: DeliveryClaim | null = null;
@@ -309,12 +328,12 @@ export async function notify(args: NotifyArgs): Promise<NotifyResult> {
           deliveryError ??= new Error(`Email provider returned false for ${args.eventKey}`);
         }
         if (notificationId && emailClaim?.state === 'claimed') {
-          await finishDelivery(notificationId, 'email', emailClaim.token, emailSent);
+          await recordDelivery('email', emailClaim.token, emailSent);
         }
       }
     } catch (err) {
       if (notificationId && emailClaim?.state === 'claimed') {
-        await finishDelivery(notificationId, 'email', emailClaim.token, false);
+        await recordDelivery('email', emailClaim.token, false);
       }
       emailOutcome = 'failed';
       deliveryError ??= err;
@@ -330,10 +349,10 @@ export async function notify(args: NotifyArgs): Promise<NotifyResult> {
       pushClaim = notificationId ? await claimDelivery(notificationId, 'push') : null;
       if (pushClaim?.state === 'sent' || pushClaim?.state === 'in_progress') {
         if (pushClaim.state === 'sent') pushSent = true;
-        return { notificationId, emailSent, pushSent, emailOutcome };
+        return { notificationId, emailSent, pushSent, emailOutcome, pushOutcome: pushClaim.state };
       }
       // claimDelivery already sets pushAttempted when the lease is acquired.
-      await sendPushToUser(
+      pushOutcome = await sendPushToUser(
         user._id.toString(),
         {
           title: built.title,
@@ -349,14 +368,15 @@ export async function notify(args: NotifyArgs): Promise<NotifyResult> {
         },
         { skipPrefCheck: true },
       );
-      pushSent = true;
+      pushSent = !storedId || pushOutcome !== 'failed';
       if (notificationId && pushClaim?.state === 'claimed') {
-        await finishDelivery(notificationId, 'push', pushClaim.token, true);
+        await recordDelivery('push', pushClaim.token, pushSent);
       }
     } catch (err) {
       if (notificationId && pushClaim?.state === 'claimed') {
-        await finishDelivery(notificationId, 'push', pushClaim.token, false);
+        await recordDelivery('push', pushClaim.token, false);
       }
+      pushOutcome = 'failed';
       console.error(`[notify] Push failed for ${args.eventKey}:`, err);
       deliveryError ??= err;
     }
@@ -366,7 +386,7 @@ export async function notify(args: NotifyArgs): Promise<NotifyResult> {
     const message = deliveryError instanceof Error ? deliveryError.message : String(deliveryError);
     throw new Error(`Notification delivery failed for ${args.eventKey}: ${message}`);
   }
-  return { notificationId, emailSent, pushSent, emailOutcome };
+  return { notificationId, emailSent, pushSent, emailOutcome, pushOutcome };
 }
 
 /**

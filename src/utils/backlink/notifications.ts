@@ -26,7 +26,7 @@ function fireAndForget(
       // Variable path keeps this module independent of the FCM feature branch at compile time.
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const sendPushToUser = require(fcmModulePath)?.sendPushToUser as
-        | ((id: string, p: PushPayload) => Promise<void>)
+        | ((id: string, p: PushPayload) => Promise<unknown>)
         | undefined;
       if (!sendPushToUser) return;
       await sendPushToUser(userId.toString(), payload);

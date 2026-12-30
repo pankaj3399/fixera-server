@@ -714,6 +714,8 @@ export interface IBooking extends Document {
     cancellationReason?: string;
     /** When the professional got the "quotation request" notification at the intake start. */
     quotationRequestedAt?: Date;
+    /** Its email or push failed: not tried again before this moment. */
+    quotationRetryAt?: Date;
     rescheduleRequest?: IIntakeRescheduleRequest;
   };
   /**
@@ -1711,6 +1713,7 @@ const BookingSchema = new Schema({
       cancellationKind: { type: String, enum: ['declined', 'cancelled', 'rejected'] },
       cancellationReason: { type: String, trim: true, maxlength: 1000 },
       quotationRequestedAt: { type: Date },
+      quotationRetryAt: { type: Date },
       rescheduleRequest: {
         type: new Schema({
           status: { type: String, enum: ['pending', 'accepted', 'declined'], required: true },

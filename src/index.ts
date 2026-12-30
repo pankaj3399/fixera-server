@@ -90,8 +90,9 @@ app.get('/health', (req: Request, res: Response) => {
 // Renovation intakes that started: the professional's quotation request is
 // sent on the next API request (at most once a minute per instance), since
 // serverless keeps no timer running (see utils/renovationIntakeStart).
-app.use('/api', (_req: Request, _res: Response, next) => {
-  const sweep = sweepIntakeStartsOnRequest();
+app.use('/api', (req: Request, _res: Response, next) => {
+  // The scheduled address runs the check itself and reports its errors.
+  const sweep = req.path === '/public/cron/renovation-intakes' ? null : sweepIntakeStartsOnRequest();
   if (sweep) waitUntil(sweep);
   next();
 });

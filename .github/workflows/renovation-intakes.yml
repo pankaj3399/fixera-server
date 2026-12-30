@@ -1,0 +1,38 @@
+name: Renovation intake start
+
+# Vercel's free plan runs a cron at most once a day, and the server checks for
+# started intakes only while it serves requests (sweepIntakeStartsOnRequest in
+# src/index.ts). This request makes sure one arrives, so the professional gets
+# the quotation request around the intake start when nobody is on the site.
+# GitHub may start a scheduled run some minutes late.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: renovation-intakes
+
+jobs:
+  check:
+    if: github.repository == 'pankaj3399/fixera-server'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      # With the CRON_SECRET secret (the server's own) the run fails when a request
+      # could not be sent. Without it any /api route starts the check, unseen.
+      # Set the API_URL variable when the server moves.
+      - shell: bash
+        run: |
+          get() { curl --fail --silent --show-error --max-time 60 --retry 2 "$@"; }
+          if [ -n "$CRON_SECRET" ]; then
+            get --header "Authorization: Bearer $CRON_SECRET" "$API_URL/api/public/cron/renovation-intakes" | jq --exit-status '.data | ., .errors == 0'
+          else
+            echo "::notice::CRON_SECRET is not set, so this run cannot see whether sending worked."
+            test "$(get --output /dev/null --write-out '%{http_code}' "$API_URL/api/public/marketing/languages")" = 200
+          fi
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          API_URL: ${{ vars.API_URL || 'https://fixera-server-silk.vercel.app' }}

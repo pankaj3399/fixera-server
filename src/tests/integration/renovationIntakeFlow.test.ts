@@ -424,7 +424,8 @@ describeDb('Renovation RFQ intake: slot picking and professional actions (dispos
       const bookingId = await rfqWithIntake();
       expect((await call(respondToIntakeRequest, pro, bookingId, { action: 'accept' })).statusCode).toBe(200);
       notifyMock.mockClear();
-      const requests = () => sent().filter((args) => args.eventKey === 'professional.renovation_quotation_request');
+      // Stored in the bell first, then emailed and pushed: count the second.
+      const requests = () => sent().filter((args) => args.eventKey === 'professional.renovation_quotation_request' && args.delivery?.sendEmail !== false);
       // Off in tests unless enabled.
       expect(sweepIntakeStartsOnRequest({ now: Date.now() })).toBeNull();
 
