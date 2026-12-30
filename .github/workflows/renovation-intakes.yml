@@ -20,19 +20,30 @@ jobs:
     if: github.repository == 'pankaj3399/fixera-server'
     runs-on: ubuntu-latest
     timeout-minutes: 3
+    strategy:
+      fail-fast: false # A problem on one server does not stop the check on the other.
+      matrix:
+        include:
+          - server: staging
+            url: https://fixera-server-silk.vercel.app
+            secret: CRON_SECRET
+          - server: production
+            url: https://api.fixtract.com
+            secret: PROD_CRON_SECRET
+    name: ${{ matrix.server }}
     steps:
-      # With the CRON_SECRET secret (the server's own) the run fails when a request
-      # could not be sent. Without it any /api route starts the check, unseen.
-      # Set the API_URL variable when the server moves.
+      # With the server's own CRON_SECRET stored under the name above, the run fails
+      # when a request could not be sent. Without it any /api route starts the
+      # check, unseen.
       - shell: bash
         run: |
           get() { curl --fail --silent --show-error --max-time 60 --retry 2 "$@"; }
           if [ -n "$CRON_SECRET" ]; then
             get --header "Authorization: Bearer $CRON_SECRET" "$API_URL/api/public/cron/renovation-intakes" | jq --exit-status '.data | ., .errors == 0'
           else
-            echo "::notice::CRON_SECRET is not set, so this run cannot see whether sending worked."
+            echo "::notice::${{ matrix.secret }} is not set, so this run cannot see whether sending worked."
             test "$(get --output /dev/null --write-out '%{http_code}' "$API_URL/api/public/marketing/languages")" = 200
           fi
         env:
-          CRON_SECRET: ${{ secrets.CRON_SECRET }}
-          API_URL: ${{ vars.API_URL || 'https://fixera-server-silk.vercel.app' }}
+          CRON_SECRET: ${{ secrets[matrix.secret] }}
+          API_URL: ${{ matrix.url }}
