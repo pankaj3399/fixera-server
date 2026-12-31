@@ -61,6 +61,17 @@ describe('public CMS search and filters', () => {
     expect(ids(await call(listPublicCmsContent, { q: '<b>' }))).toEqual([]);
   });
 
+  it('puts title matches first and does not match the middle of a word in the text', async () => {
+    useDocs([
+      doc('blinds', 'en', { title: 'Blinds', body: 'A weatherproof motor', publishedAt: '2026-09-01T00:00:00Z' }),
+      doc('walls', 'en', { title: 'Walls', body: 'Below the roof', publishedAt: '2026-08-01T00:00:00Z' }),
+      doc('reno', 'en', { title: 'Woningrenovatie', publishedAt: '2026-07-01T00:00:00Z' }),
+      roof,
+    ]);
+    expect(ids(await call(listPublicCmsContent, { q: 'roof' }))).toEqual(['roof', 'walls']);
+    expect(ids(await call(listPublicCmsContent, { q: 'renovatie' }))).toEqual(['reno']);
+  });
+
   it('filters by service and by year, and keeps offering every choice', async () => {
     const byService = await call(listPublicCmsContent, { locale: 'nl', serviceSlug: 'roofing' });
     expect(ids(byService)).toEqual(['dak']);

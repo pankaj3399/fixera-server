@@ -31,27 +31,49 @@ interface SearchableDoc {
   translatedFrom?: unknown;
 }
 
-function docMatches(doc: SearchableDoc, terms: string[]): boolean {
-  const text = foldText(
-    [doc.title, doc.excerpt, (doc.tags || []).join(" "), plainText(doc.body || "")].filter(Boolean).join(" ")
-  );
-  return terms.every((term) => text.includes(term));
+/** True when `term` begins a word of `text`: "roof" finds "roofing", not "weatherproof". */
+function startsWord(text: string, term: string): boolean {
+  for (let at = text.indexOf(term); at >= 0; at = text.indexOf(term, at + 1)) {
+    if (at === 0 || !/[\p{L}\p{N}]/u.test(text[at - 1])) return true;
+  }
+  return false;
 }
 
 /**
- * Returns a test for "this article matches the search in at least one language".
- * `corpus` holds every publicly visible language version, so a word typed in
- * English finds an article that is shown in Dutch. Versions belong together
- * through `translatedFrom` or, for older content, a shared slug.
+ * 0 when a word is missing, otherwise the rank of the weakest word: 3 for the
+ * start of a word in the title, 2 for a tag or inside a title word (Dutch
+ * compounds: "renovatie" in "woningrenovatie"), 1 for the summary or text.
  */
-export function cmsSearchMatcher(corpus: SearchableDoc[], terms: string[]): (doc: SearchableDoc) => boolean {
-  const families = new Set<string>();
-  const slugs = new Set<string>();
+function docScore(doc: SearchableDoc, terms: string[]): number {
+  const title = foldText(doc.title || "");
+  const tags = foldText((doc.tags || []).join(" "));
+  const text = foldText(`${doc.excerpt || ""} ${plainText(doc.body || "")}`);
+  return Math.min(
+    ...terms.map((term) => {
+      if (startsWord(title, term)) return 3;
+      if (title.includes(term) || startsWord(tags, term)) return 2;
+      return startsWord(text, term) ? 1 : 0;
+    })
+  );
+}
+
+/**
+ * Returns the search score of an article: the best score of its language
+ * versions, 0 when none matches. `corpus` holds every publicly visible version,
+ * so a word typed in English finds an article that is shown in Dutch. Versions
+ * belong together through `translatedFrom` or, for older content, a shared slug.
+ */
+export function cmsSearchScorer(corpus: SearchableDoc[], terms: string[]): (doc: SearchableDoc) => number {
+  const families = new Map<string, number>();
+  const slugs = new Map<string, number>();
   const familyOf = (doc: SearchableDoc) => String(doc.translatedFrom || doc._id);
+  const keepBest = (scores: Map<string, number>, key: string, score: number) =>
+    scores.set(key, Math.max(score, scores.get(key) ?? 0));
   for (const doc of corpus) {
-    if (!docMatches(doc, terms)) continue;
-    families.add(familyOf(doc));
-    if (doc.slug) slugs.add(doc.slug);
+    const score = docScore(doc, terms);
+    if (score === 0) continue;
+    keepBest(families, familyOf(doc), score);
+    if (doc.slug) keepBest(slugs, doc.slug, score);
   }
-  return (doc) => families.has(familyOf(doc)) || (!!doc.slug && slugs.has(doc.slug));
+  return (doc) => Math.max(families.get(familyOf(doc)) ?? 0, (doc.slug && slugs.get(doc.slug)) || 0);
 }
