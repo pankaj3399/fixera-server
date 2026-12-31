@@ -22,7 +22,7 @@ import {
   isCmsDocPubliclyVisible,
 } from "../../utils/cms/publicVisibility";
 import { resolveLocalizedRelatedContent } from "../../utils/cms/relatedContent";
-import { cmsSearchMatcher, cmsSearchTerms } from "../../utils/cms/contentSearch";
+import { cmsSearchScorer, cmsSearchTerms } from "../../utils/cms/contentSearch";
 
 const LISTING_FIELDS =
   "type title slug locale excerpt coverImage coverImageAlt tags publishedAt seo category author authorOverride relatedServiceSlug updatedAt translatedFrom";
@@ -139,10 +139,10 @@ function stripListingVisibilityMetadata<T extends Record<string, any>>(docs: T[]
 }
 
 /**
- * Test for the `q` search of a public list, or null when nothing was searched.
- * Looks through every public language version of the type (see cmsSearchMatcher).
+ * Scores articles for the `q` search of a public list, or null when nothing was searched.
+ * Looks through every public language version of the type (see cmsSearchScorer).
  */
-async function publicSearchMatcher(
+async function publicSearchScorer(
   type: CmsContentType,
   q: unknown,
   countryFilter: Record<string, unknown>,
@@ -153,7 +153,7 @@ async function publicSearchMatcher(
   const docs = await CmsContent.find({ type, status: "published", ...countryFilter })
     .select("type slug title excerpt body tags translatedFrom")
     .lean();
-  return cmsSearchMatcher(await filterCmsDocsVisibleThroughSource(docs as any[], countryCode), terms);
+  return cmsSearchScorer(await filterCmsDocsVisibleThroughSource(docs as any[], countryCode), terms);
 }
 
 /** UTC publication year, the same day the site prints on a card. */
@@ -207,7 +207,7 @@ export const listPublicCmsContent = async (req: Request, res: Response) => {
     // matching document. Merge/sort/pagination keep exact in-memory
     // semantics because hybrid locale lists cannot page correctly from a
     // single DB query (fallbacks fill gaps left by the requested locale).
-    const [primary, fallback, matchesSearch] = await Promise.all([
+    const [primary, fallback, searchScore] = await Promise.all([
       CmsContent.find(buildFilter(locale))
         .select(LISTING_FIELDS)
         .lean(),
@@ -216,7 +216,7 @@ export const listPublicCmsContent = async (req: Request, res: Response) => {
         : CmsContent.find(buildFilter(CMS_DEFAULT_LOCALE))
             .select(LISTING_FIELDS)
             .lean(),
-      publicSearchMatcher(type, req.query.q, baseFilter, countryCode),
+      publicSearchScorer(type, req.query.q, baseFilter, countryCode),
     ]);
 
     // A translation may only be listed while its source is still public
@@ -232,6 +232,10 @@ export const listPublicCmsContent = async (req: Request, res: Response) => {
     // stripping: translatedFrom is needed to suppress a source whose slug
     // differs from its manual translation.
     const published = mergeLocaleFallback(visiblePrimary, visibleFallback);
+    // Search results: best match first, then newest first like the full list.
+    const scores = new Map(searchScore ? published.map((doc) => [String(doc._id), searchScore(doc)]) : []);
+    const scoreOf = (doc: any) => scores.get(String(doc._id)) ?? 0;
+    const byDate = compareByPublishedDesc(locale);
     // Service, year and search narrow the merged list. The choices offered are
     // those of the whole list, so picking one never hides the others.
     const filters = {
@@ -243,9 +247,9 @@ export const listPublicCmsContent = async (req: Request, res: Response) => {
         (doc) =>
           (!filterable || !serviceSlug || doc.relatedServiceSlug === serviceSlug) &&
           (year === null || publishedYear(doc) === year) &&
-          (!matchesSearch || matchesSearch(doc))
+          (!searchScore || scoreOf(doc) > 0)
       )
-    ).sort(compareByPublishedDesc(locale));
+    ).sort((a, b) => scoreOf(b) - scoreOf(a) || byDate(a, b));
     const total = merged.length;
     const items = merged.slice(skip, skip + limit);
 
@@ -393,7 +397,7 @@ export const listPublicFaq = async (req: Request, res: Response) => {
 
     const faqFilter = cmsCountryVisibilityFilter(countryCode);
 
-    const [rawItems, rawEnItems, matchesSearch] = await Promise.all([
+    const [rawItems, rawEnItems, searchScore] = await Promise.all([
       CmsContent.find({
         type: "faq",
         status: "published",
@@ -414,7 +418,7 @@ export const listPublicFaq = async (req: Request, res: Response) => {
             .select("title slug locale body category publishedAt updatedAt translatedFrom")
             .sort({ category: 1, publishedAt: -1 })
             .lean(),
-      publicSearchMatcher("faq", req.query.q, faqFilter, countryCode),
+      publicSearchScorer("faq", req.query.q, faqFilter, countryCode),
     ]);
 
     // Filter before merging so a hidden translation does not suppress the en
@@ -429,7 +433,7 @@ export const listPublicFaq = async (req: Request, res: Response) => {
     // Merge before stripping: translatedFrom is needed to suppress a source
     // whose slug differs from its manual translation.
     const merged = stripListingVisibilityMetadata(
-      mergeLocaleFallback(items, enItems).filter((doc) => !matchesSearch || matchesSearch(doc))
+      mergeLocaleFallback(items, enItems).filter((doc) => !searchScore || searchScore(doc) > 0)
     ).sort((a, b) => {
       const byCategory = String(a.category ?? "").localeCompare(String(b.category ?? ""));
       if (byCategory !== 0) return byCategory;
