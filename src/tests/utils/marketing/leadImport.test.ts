@@ -143,14 +143,36 @@ describe('marketing lead workbook validation', () => {
 
   it('enforces the file size and row limits', () => {
     expect(() =>
-      validateLeadWorkbook(Buffer.alloc(5 * 1024 * 1024 + 1), { serviceIndex }),
-    ).toThrow(/5 MB or smaller/);
+      validateLeadWorkbook(Buffer.alloc(20 * 1024 * 1024 + 1), { serviceIndex }),
+    ).toThrow(/20 MB or smaller/);
 
     const rows = [header];
-    for (let i = 0; i <= 5000; i += 1) {
+    for (let i = 0; i <= 100_000; i += 1) {
       rows.push([`person-${i}@example.com`, 'BE', 'nl', 'Plumbing']);
     }
-    expect(() => parse(rows)).toThrow(/more than 5000 data rows/);
+    expect(() => parse(rows)).toThrow(/more than 100,000 data rows/);
+  });
+
+  it('accepts 100,000 data rows', () => {
+    const rows = [header];
+    for (let i = 0; i < 100_000; i += 1) {
+      rows.push([`person-${i}@example.com`, 'BE', 'nl', 'Plumbing']);
+    }
+    expect(parse(rows).rows).toHaveLength(100_000);
+  });
+
+  it('allows five columns and ignores columns that are only formatted', () => {
+    const lead = ['a@example.com', 'BE', 'nl', 'Plumbing', 'x'];
+    expect(() => parse([[...header, 'Name', 'Phone'], [...lead, 'y']])).toThrow(/6 columns; at most 5/);
+
+    // Excel often declares a range far beyond the cells that hold text.
+    const sheet = XLSX.utils.aoa_to_sheet([[...header, 'Name'], lead]);
+    sheet['!ref'] = 'A1:XFD1048576';
+    sheet.Z9000 = { t: 's', v: '' };
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, sheet, 'Leads');
+    const buffer = XLSX.write(workbook, { type: 'buffer', bookType: 'biff8' }) as Buffer;
+    expect(validateLeadWorkbook(buffer, { serviceIndex }).rows).toHaveLength(1);
   });
 
   it('bounds stored errors while counting every failed row', () => {

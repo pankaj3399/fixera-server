@@ -11,12 +11,12 @@ import {
 } from './serviceCatalog';
 import { leadTupleKey } from './leadIdentity';
 
-export const MARKETING_LEAD_MAX_FILE_BYTES = 5 * 1024 * 1024;
-export const MARKETING_LEAD_MAX_ROWS = 5000;
+export const MARKETING_LEAD_MAX_FILE_BYTES = 20 * 1024 * 1024;
+export const MARKETING_LEAD_MAX_ROWS = 100_000;
 /** Blank/header rows allowed beyond the data-row limit before a sheet is refused. */
 const MARKETING_LEAD_SHEET_ROW_ALLOWANCE = 1000;
 const MARKETING_LEAD_MAX_SHEET_ROWS = MARKETING_LEAD_MAX_ROWS + MARKETING_LEAD_SHEET_ROW_ALLOWANCE;
-const MARKETING_LEAD_MAX_SHEET_COLUMNS = 100;
+const MARKETING_LEAD_MAX_SHEET_COLUMNS = 5;
 export const MARKETING_LEAD_MAX_ERRORS = 200;
 export const MARKETING_LEAD_MAX_SERVICES = 20;
 export const MARKETING_LEAD_MAX_EMAIL_LENGTH = 320;
@@ -94,6 +94,33 @@ function firstNonEmptyMatrixRow(matrix: unknown[][]): number {
   return matrix.findIndex((row) => row.some((cell) => cellText(cell).length > 0));
 }
 
+/** The rows and columns that hold text; formatting alone does not count. */
+function usedRange(sheet: XLSX.WorkSheet): { range: XLSX.Range; columns: number } | null {
+  const rows = (sheet['!data'] || []) as Array<Array<XLSX.CellObject | undefined> | undefined>;
+  const columns = new Set<number>();
+  let firstRow = -1;
+  let lastRow = -1;
+  rows.forEach((row, rowIndex) => {
+    row?.forEach((cell, columnIndex) => {
+      if (!cell || cellText(cell.w ?? cell.v).length === 0) return;
+      columns.add(columnIndex);
+      if (firstRow < 0) firstRow = rowIndex;
+      lastRow = rowIndex;
+    });
+  });
+  if (firstRow < 0) return null;
+  let firstColumn = Infinity;
+  let lastColumn = 0;
+  for (const column of columns) {
+    firstColumn = Math.min(firstColumn, column);
+    lastColumn = Math.max(lastColumn, column);
+  }
+  return {
+    range: { s: { r: firstRow, c: firstColumn }, e: { r: lastRow, c: lastColumn } },
+    columns: columns.size,
+  };
+}
+
 function readFirstNonEmptySheet(buffer: Buffer): { matrix: unknown[][]; startRow: number } {
   let workbook: XLSX.WorkBook;
   try {
@@ -101,6 +128,7 @@ function readFirstNonEmptySheet(buffer: Buffer): { matrix: unknown[][]; startRow
       type: 'buffer',
       raw: false,
       cellDates: false,
+      dense: true,
       // Stop reading rows while parsing: a small file can declare a huge `!ref`
       // range, and materializing it would exhaust memory on the request thread.
       sheetRows: MARKETING_LEAD_MAX_SHEET_ROWS + 1,
@@ -112,15 +140,16 @@ function readFirstNonEmptySheet(buffer: Buffer): { matrix: unknown[][]; startRow
   for (const sheetName of workbook.SheetNames) {
     const sheet = workbook.Sheets[sheetName];
     if (!sheet) continue;
-    const ref = sheet['!ref'];
-    if (!ref) continue;
-    const range = XLSX.utils.decode_range(ref);
-    if (
-      range.e.r - range.s.r + 1 > MARKETING_LEAD_MAX_SHEET_ROWS ||
-      range.e.c - range.s.c + 1 > MARKETING_LEAD_MAX_SHEET_COLUMNS
-    ) {
+    const used = usedRange(sheet);
+    if (!used) continue;
+    if (used.range.e.r >= MARKETING_LEAD_MAX_SHEET_ROWS) {
       throw new LeadWorkbookError(
-        `The worksheet is larger than the allowed import range (${MARKETING_LEAD_MAX_SHEET_ROWS} rows, ${MARKETING_LEAD_MAX_SHEET_COLUMNS} columns)`,
+        `The worksheet has more than ${MARKETING_LEAD_MAX_SHEET_ROWS.toLocaleString('en-US')} rows. Split it into smaller files.`,
+      );
+    }
+    if (used.columns > MARKETING_LEAD_MAX_SHEET_COLUMNS) {
+      throw new LeadWorkbookError(
+        `The worksheet has ${used.columns} columns; at most ${MARKETING_LEAD_MAX_SHEET_COLUMNS} are allowed. Remove the columns you do not need.`,
       );
     }
     const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
@@ -128,8 +157,9 @@ function readFirstNonEmptySheet(buffer: Buffer): { matrix: unknown[][]; startRow
       defval: '',
       raw: false,
       blankrows: true,
+      range: used.range,
     });
-    if (firstNonEmptyMatrixRow(matrix) >= 0) return { matrix, startRow: range.s.r };
+    return { matrix, startRow: used.range.s.r };
   }
   throw new LeadWorkbookError('The workbook does not contain a non-empty worksheet');
 }
@@ -163,7 +193,7 @@ export function validateLeadWorkbook(
     throw new LeadWorkbookError('The uploaded file is not a valid .xlsx or .xls workbook');
   }
   if (buffer.length > MARKETING_LEAD_MAX_FILE_BYTES) {
-    throw new LeadWorkbookError('The workbook must be 5 MB or smaller');
+    throw new LeadWorkbookError('The workbook must be 20 MB or smaller');
   }
 
   const { matrix, startRow } = readFirstNonEmptySheet(buffer);
@@ -199,7 +229,7 @@ export function validateLeadWorkbook(
   }
   if (dataRows.length > MARKETING_LEAD_MAX_ROWS) {
     throw new LeadWorkbookError(
-      `The workbook contains more than ${MARKETING_LEAD_MAX_ROWS} data rows`,
+      `The workbook contains more than ${MARKETING_LEAD_MAX_ROWS.toLocaleString('en-US')} data rows`,
     );
   }
 
