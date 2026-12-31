@@ -174,11 +174,83 @@ function serializeLead(
   };
 }
 
-type WriteOutcome = {
-  imported: boolean;
-  duplicate: boolean;
-  failed: boolean;
-};
+type WriteOutcome = 'imported' | 'duplicate' | 'failed';
+
+/** Rows per database command; large imports would time out one row at a time. */
+const LEAD_WRITE_BATCH = 1000;
+const LEAD_WRITE_PARALLEL_BATCHES = 4;
+/** Emails per lookup, so one query never nears MongoDB's 16 MB limit. */
+const LEAD_EMAIL_LOOKUP_BATCH = 5000;
+
+function batches<T>(items: readonly T[], size: number): T[][] {
+  const result: T[][] = [];
+  for (let index = 0; index < items.length; index += size) result.push(items.slice(index, index + size));
+  return result;
+}
+
+/** Inserts the rows that are not active leads yet. One outcome per row, in order. */
+async function writeLeadBatch(
+  rows: LeadImportRow[],
+  sourceImportId: mongoose.Types.ObjectId,
+  inheritedOptOuts: Map<string, Date>,
+): Promise<WriteOutcome[]> {
+  const now = new Date();
+  const operations = rows.map((row) => {
+    const identityHash = leadIdentityHash(row);
+    return {
+      updateOne: {
+        filter: { identityHash, status: 'active' as const },
+        update: {
+          $setOnInsert: {
+            email: row.email,
+            emailNormalized: row.emailNormalized,
+            country: row.country,
+            locale: row.locale,
+            serviceKeys: row.serviceKeys,
+            primaryServiceKey: primaryLeadServiceKey(row.serviceKeys),
+            interestedServices: row.interestedServices,
+            identityHash,
+            status: 'active' as const,
+            unsubscribedAt: inheritedOptOuts.get(row.emailNormalized) ?? null,
+            sourceImportId,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+        upsert: true,
+        timestamps: false,
+      },
+    };
+  });
+
+  const outcomesFrom = (upsertedIds: Record<number, unknown> | undefined): WriteOutcome[] =>
+    rows.map((_row, index) => (upsertedIds && index in upsertedIds ? 'imported' : 'duplicate'));
+
+  try {
+    const result = await MarketingLead.bulkWrite(operations, { ordered: false });
+    return outcomesFrom(result.upsertedIds);
+  } catch (error) {
+    const bulkError = error as {
+      result?: { upsertedIds?: Record<number, unknown> };
+      writeErrors?: Array<{ index: number; code?: number }> | { index: number; code?: number };
+    };
+    const writeErrors = bulkError.writeErrors ? [bulkError.writeErrors].flat() : [];
+    // A concurrent import that saved the same lead first makes it a duplicate.
+    const failures = writeErrors.filter((entry) => !isDuplicateKeyError(entry));
+    if (writeErrors.length === 0 || failures.length > 0) {
+      console.error('[MARKETING] Lead import rows could not be written', {
+        importId: String(sourceImportId),
+        rows: failures.length || rows.length,
+        ...safeErrorSummary(error),
+      });
+    }
+    // Not a per-row failure (for example a lost connection): nothing is certain.
+    if (writeErrors.length === 0) return rows.map(() => 'failed');
+    const outcomes = outcomesFrom(bulkError.result?.upsertedIds);
+    for (const failure of failures) outcomes[failure.index] = 'failed';
+    return outcomes;
+  }
+}
 
 async function writeLeadRows(
   rows: LeadImportRow[],
@@ -192,9 +264,9 @@ async function writeLeadRows(
 }> {
   const emails = Array.from(new Set(rows.map((row) => row.emailNormalized)));
   const inheritedOptOuts = new Map<string, Date>();
-  if (emails.length > 0) {
+  for (const emailBatch of batches(emails, LEAD_EMAIL_LOOKUP_BATCH)) {
     const previousOptOuts = await MarketingLead.find({
-      emailNormalized: { $in: emails },
+      emailNormalized: { $in: emailBatch },
       unsubscribedAt: { $ne: null },
     })
       .select('emailNormalized unsubscribedAt')
@@ -208,74 +280,33 @@ async function writeLeadRows(
   }
 
   const outcomes: Array<{ row: LeadImportRow; outcome: WriteOutcome }> = [];
-  const WRITE_CONCURRENCY = 50;
-  for (let index = 0; index < rows.length; index += WRITE_CONCURRENCY) {
-    const chunk = rows.slice(index, index + WRITE_CONCURRENCY);
-    const chunkOutcomes = await Promise.all(
-      chunk.map(async (row): Promise<{ row: LeadImportRow; outcome: WriteOutcome }> => {
-        const now = new Date();
-        const identityHash = leadIdentityHash(row);
-        try {
-          const result = await MarketingLead.updateOne(
-            { identityHash, status: 'active' },
-            {
-              $setOnInsert: {
-                email: row.email,
-                emailNormalized: row.emailNormalized,
-                country: row.country,
-                locale: row.locale,
-                serviceKeys: row.serviceKeys,
-                primaryServiceKey: primaryLeadServiceKey(row.serviceKeys),
-                interestedServices: row.interestedServices,
-                identityHash,
-                status: 'active',
-                unsubscribedAt: inheritedOptOuts.get(row.emailNormalized) ?? null,
-                sourceImportId,
-                createdAt: now,
-                updatedAt: now,
-              },
-            },
-            { upsert: true, timestamps: false },
-          );
-          return {
-            row,
-            outcome: result.upsertedCount > 0
-              ? { imported: true, duplicate: false, failed: false }
-              : result.matchedCount > 0
-                ? { imported: false, duplicate: true, failed: false }
-                : { imported: false, duplicate: false, failed: true },
-          };
-        } catch (error) {
-          if (isDuplicateKeyError(error)) {
-            return { row, outcome: { imported: false, duplicate: true, failed: false } };
-          }
-          console.error('[MARKETING] Lead import row write failed', {
-            importId: String(sourceImportId),
-            row: row.rowNumber,
-            ...safeErrorSummary(error),
-          });
-          return { row, outcome: { imported: false, duplicate: false, failed: true } };
-        }
-      }),
+  for (const group of batches(batches(rows, LEAD_WRITE_BATCH), LEAD_WRITE_PARALLEL_BATCHES)) {
+    const results = await Promise.all(
+      group.map((batch) => writeLeadBatch(batch, sourceImportId, inheritedOptOuts)),
     );
-    outcomes.push(...chunkOutcomes);
+    group.forEach((batch, groupIndex) => {
+      batch.forEach((row, index) => outcomes.push({ row, outcome: results[groupIndex][index] }));
+    });
   }
 
   const importedEmails = new Set(
     outcomes
-      .filter((entry) => entry.outcome.imported)
+      .filter((entry) => entry.outcome === 'imported')
       .map((entry) => entry.row.emailNormalized),
   );
-  const suppressedEmails = await loadSuppressedEmailSet(Array.from(importedEmails));
+  const suppressedEmails = new Set<string>();
+  for (const emailBatch of batches(Array.from(importedEmails), LEAD_EMAIL_LOOKUP_BATCH)) {
+    for (const email of await loadSuppressedEmailSet(emailBatch)) suppressedEmails.add(email);
+  }
   const suppressedRows = outcomes.filter(
-    ({ row, outcome }) => outcome.imported && (
+    ({ row, outcome }) => outcome === 'imported' && (
       suppressedEmails.has(row.emailNormalized) || inheritedOptOuts.has(row.emailNormalized)
     ),
   ).length;
 
   const errors: LeadImportError[] = [];
   for (const entry of outcomes) {
-    if (!entry.outcome.failed) continue;
+    if (entry.outcome !== 'failed') continue;
     if (errors.length >= MARKETING_LEAD_MAX_ERRORS) break;
     errors.push({
       row: entry.row.rowNumber,
@@ -284,9 +315,9 @@ async function writeLeadRows(
   }
 
   return {
-    importedRows: outcomes.filter((entry) => entry.outcome.imported).length,
-    duplicateRows: outcomes.filter((entry) => entry.outcome.duplicate).length,
-    failedRows: outcomes.filter((entry) => entry.outcome.failed).length,
+    importedRows: outcomes.filter((entry) => entry.outcome === 'imported').length,
+    duplicateRows: outcomes.filter((entry) => entry.outcome === 'duplicate').length,
+    failedRows: outcomes.filter((entry) => entry.outcome === 'failed').length,
     errors,
     suppressedRows,
   };
